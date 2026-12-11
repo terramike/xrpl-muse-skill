@@ -169,8 +169,10 @@ current `xrpl-trade`.
   `TakerPays`/`TakerGets` fields; `Account`, `Fee`, `Sequence`,
   `LastLedgerSequence` required; no `TxnSignature`/`SigningPubKey` in
   unsigned proposals; no far-future `created_at`.
-- **Transaction-type allowlist**: `OfferCreate`, `OfferCancel`, `TrustSet`,
-  `Payment` only. Anything else is rejected.
+- **Transaction-type allowlist**: the policy's `allowed_tx_types`
+  (defaults: `OfferCreate`, `OfferCancel`, `TrustSet`, `Payment`,
+  the NFT types). Anything else is rejected. `Batch` is supported
+  only as an explicit policy opt-in — see "Batch transactions".
 - **Strict per-type field schemas**: no `Paths`, `SendMax`, `DeliverMin`,
   `Memos`, partial-payment flags, or any other smuggled field.
 - **Numeric sanity**: NaN/Infinity amounts, fees, and sequences are rejected
@@ -225,6 +227,119 @@ current `xrpl-trade`.
 Every signed transaction is appended to `~/.xrpl/audit.log`
 (hash, result, network — never secrets).
 
+### Proposal fees (standalone transactions)
+
+A standalone proposal's `Fee` is **never** taken from xrpl-py's
+autofill: autofill derives its fee from the `fee` RPC's `median_fee`,
+a network statistic polluted by other people's high-fee traffic
+(observed 2026-11-25: base/open fees of 10 drops while the median
+read 5000 and autofill returned 5985). Instead the proposer issues
+its own `fee` RPC and applies the rule:
+
+- **Fee = 2 × max(open_ledger_fee, base_fee)**, whole drops — 20
+  drops at the usual network values. `median_fee` is never read.
+- The fee is written into the transaction **before** the proposal is
+  hashed, so the human's approval binds the exact fee; the review
+  printout shows the derivation (`fee rule: 2 x max(open 10, base
+  10) = 20 drops`).
+- **Fail closed.** A failed fee RPC, or inputs that are missing,
+  non-numeric, non-positive, or above the 100,000-drop sanity
+  ceiling, stops the proposal — there is no fallback fee. The fee
+  cap comes from the bound profile's policy (`max_fee_drops`; for
+  gifts, the giveaway policy's): if no valid cap can be obtained
+  the proposer stops, and a computed fee above the cap is refused,
+  never clamped. The signer's own cap check is unchanged and stays
+  the backstop.
+- **`--fee N`** (every proposing subcommand): an exact fee override
+  in drops. It must be ≥ the current `base_fee` and ≤ the policy
+  cap (and ≤ `--max-fee` when both are given), and it still requires
+  a working fee RPC — the floor check needs `base_fee`.
+- **`--max-fee N`**: a pure ceiling in drops. If the rule fee
+  exceeds it the proposal is refused; it never raises a fee.
+
+Batch transactions use their own fee rule — see below.
+
+### Batch transactions (XLS-56)
+
+A Batch wraps 2–4 inner transactions in one outer transaction that
+applies atomically (`tfAllOrNothing` only in v1): either every inner
+commits or none does. The motivating case is cancel + replace — pull
+an old offer and post its replacement in a single atomic step.
+
+- **One proposal, one hash.** `xrpl-trade batch` builds the outer as a
+  raw wire dict, validates it with the same wire validator the signer
+  runs, and saves ONE proposal (action `batch`). The ceremony renders
+  every inner, in order, from the bound bytes — at propose time and at
+  sign time; an inner that cannot be rendered stops the signer.
+- **Opt-in policy.** `Batch` is never in the default
+  `allowed_tx_types`; a policy enables it only by listing `"Batch"`
+  explicitly in a reviewed policy edit, alongside the inner types it
+  may carry.
+- **Wire rules.** Single profile account everywhere (no nested Batch,
+  no tickets, multisign, delegation, or sponsorship fields); inners
+  carry `Fee: "0"`, an empty `SigningPubKey`, exactly the
+  `tfInnerBatchTxn` flag, and consecutive sequences after the outer.
+  The signer validates the RAW outer and every RAW inner before any
+  SDK conversion, then compares the converted signing input to the
+  approved bytes — any drift is a hard stop.
+- **Parity.** Every inner passes the standalone checks (schema,
+  amounts, pair/token allowlist, offer expiry window + book
+  deviation, RequireDestTag, destination allowlist) with only the
+  four documented field adaptations (`Fee`, `SigningPubKey`, `Flags`,
+  `LastLedgerSequence`). Each inner's type must ALSO appear in the
+  bound policy's own `allowed_tx_types` — passing the fixed v1
+  inner list is not enough. Accounting: per-inner per-transaction
+  limits (a non-XRP per-tx cap is never applied to the batch
+  aggregate), per-asset sums, the outer fee counted once, the XRP
+  per-transaction cap on total XRP out (inners + fee), and ONE
+  atomic reservation — taken through the Batch reservation path,
+  never the standalone one — against the rolling-24h caps. The
+  ceremony renders every inner with FULL destination and issuer
+  addresses (no truncation) in both approval views.
+- **Fee rule.** Outer `Fee = (N + 2) × max(open_ledger_fee, base_fee)`
+  from the `fee` RPC at proposal time, whole drops (fractional
+  intermediates round up), bound in the approved bytes. A computed
+  fee above the policy fee cap is refused — never clamped. The
+  proposer stops if it cannot obtain a valid cap from the bound
+  policy file (unreadable, unparseable, missing, or invalid
+  `max_fee_drops`) — it never proposes a fee it could not check.
+- **Verification.** The outer result alone is never the outcome.
+  Success requires the validated outer `tesSUCCESS` AND a validated
+  `tesSUCCESS` record for every expected inner in that same ledger
+  with `ParentBatchID` == the outer hash. Settlement evidence is
+  strict: absence counts only from the exact validated ledger with
+  a complete transaction list, or from a scoped `txnNotFound` with
+  explicit complete-search evidence — any other lookup error, a
+  missing result, or an unknown charged fee leaves the batch
+  UNRESOLVED with its hold in place. On success the signer prints
+  the verified offer effects (resting / filled / succeeded-no-
+  deletion, from the inner records' metadata) and the sequence
+  effect; on rollback it prints the fee and the sequence effect.
+  A rolled-back batch (no inner committed) releases the trade
+  amounts and retains the fee actually charged — read from the
+  validated record's account balance delta, which can be less
+  than the specified fee (`tecINSUFF_FEE`); the specified `Fee`
+  field alone never establishes the charged amount. A batch whose
+  inclusion cannot be proven stays UNRESOLVED with its hold in
+  place until a complete search of the persisted submission range
+  proves non-inclusion. Before submission the signer persists the
+  network, submission ledger range, outer hash, and expected inner
+  hashes (`~/.xrpl/hidden_files/batch-<hash>.json`) and marks the
+  reservation entries themselves as Batch-owned: a Batch hold
+  resolves only through Batch evidence — if the record file is
+  lost, reconciliation rebuilds it from the validated outer record
+  on the ledger, and audit-log recovery merges the verification
+  inputs (last ledger, submission ledger, Batch marker) across all
+  audit events for the hash, so a later submission-error entry
+  cannot displace them.
+- **Ledger note.** An inner `OfferCancel` naming a missing offer
+  whose sequence is valid (a real offer that has filled or been
+  removed) succeeds with no deletion inside a Batch — the batch
+  commits (closeout fixture 3c, 2026-12-04). A cancel naming an
+  out-of-range sequence rolls the whole batch back (fixture 3d);
+  per §5 a rollback is reported by its fee and sequence effect,
+  without attributing the cause to a specific inner.
+
 ### The platform boundary (read this)
 
 `--approve` is an *assertion*, not evidence of human approval. v0.5 is
@@ -276,7 +391,10 @@ is mandatory and must match the profile the proposal was built for.
   operator enables them.
 - `destination_allowlist` — `[{address, destination_tag, added_at}]` pairs
   (empty = no payments). Entries added through the tooling are timestamped
-  and every add/remove is written to the audit log. The signing ceremony
+  and every add/remove is written to the audit log. An entry may also carry
+  an optional display-only `label` (1–40 characters, no control/format
+  characters; written only by the allowlist ceremony below — it never
+  affects enforcement). The signing ceremony
   flags Payments to destinations added within the last 24h with a loud
   **NEW DESTINATION** warning — a prompt-injected allowlist add followed by
   a quick-tapped proposal is the attack this catches.
@@ -300,6 +418,53 @@ is mandatory and must match the profile the proposal was built for.
   operators must deliberately add `NFTokenMint` / `NFTokenCreateOffer` /
   `NFTokenAcceptOffer` to enable NFTs (and set `nft.allow_buy_offers=true`
   for the buy side).
+
+### Managing the destination allowlist: the two-step ceremony
+
+The allowlist decides where payments may go, so editing it is a
+ceremony, never a single command. `add`/`remove` write NOTHING — they
+validate the pair (real base58-checksum validation; a seed-like input
+is refused with the seed warning), print the exact diff, and record
+ONE pending change under a change hash. A separate `approve` step,
+carrying the full hash, applies exactly that change. There is no
+bypass: no flag, environment variable, or config key applies a change
+without the two steps.
+
+```bash
+# STEP 1 — propose the change (an agent may run this step, then show
+# the operator the printed diff + change hash):
+xrpl-trade allowlist add --address r… [--destination-tag N] [--label "…"]
+xrpl-trade allowlist remove --address r… [--destination-tag N]
+# → prints the exact diff + the full change hash; policy.json unchanged.
+
+# STEP 2 — HUMAN STEP: the operator approves that exact hash, and
+# only on the operator's explicit yes for that hash:
+xrpl-trade allowlist approve --hash <full 64-char change hash>
+
+xrpl-trade allowlist list    # full addresses, tags, ages, labels,
+                             # and the policy's current sha256
+xrpl-trade allowlist cancel  # discard the pending change
+```
+
+Rules of the ceremony:
+
+- One pending change at a time; it expires after 1 hour. `approve`
+  re-checks everything at apply time (mode, expiry, the policy digest
+  the change was proposed against, the record's own hash) — if the
+  policy changed since the proposal, the change is stale and refused.
+- Read-only mode refuses `add`/`remove`/`approve` (audit-logged);
+  `list` and `cancel` still work.
+- Applying a change changes the policy digest: pending proposals
+  bound to the old digest are invalidated, and any signing profile
+  that pins this policy's digest refuses to sign until it is
+  re-synced with `xrpl-sign sync-profile --profile <name>`. The diff
+  printed at both steps names the affected proposals and profiles.
+- The 24h **NEW DESTINATION** warning is unchanged: a destination
+  starts its warning window when the change is APPLIED.
+- **Downgrade warning:** entries with a `label` require this release's
+  signer. An older signer refuses a policy file containing labeled
+  entries (unknown key — fail-closed). Downgrading with labeled
+  entries in place requires removing the labels first.
 
 ## NFTs
 
@@ -389,6 +554,15 @@ injection only, never in chat.
 
 The giveaway flow is in `references/giveaway.md`.
 `giveaway setup` writes the narrow policy and stores a donation-wallet seed only when the operator pastes one. It does not print that seed.
+
+The giveaway opt-in flow adds its pair to the destination allowlist
+directly. (Decision, recorded: the direct add inside this flow is an
+exception to the allowlist ceremony, and it is bounded to the skill's
+own fixed opt-in pair — the compiled-in donation wallet with tag 777.
+A community leader running the flow against a CUSTOM donation wallet
+does not get the exception: the pair must already be on the allowlist,
+added through the `allowlist add` → `allowlist approve` ceremony, or
+the flow stops before proposing and names those commands.)
 
 ## XRPresso discovery: marketplace search (read-only)
 

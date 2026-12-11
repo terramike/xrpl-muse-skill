@@ -182,6 +182,7 @@ except C.SpentTracker.StateError:
 # the xrpl-py sign call are injected fakes — the lifecycle, not the
 # cryptography, is under test.
 POL_DOC = {"policy_version": C.POLICY_VERSION,
+           "max_fee_drops": 1000,
            "spend_limits": {"XRP": {"per_tx": "25", "per_day": "100"}},
            "destination_allowlist": [{"address": DEST}]}
 POLF = tmp / "policy.json"
@@ -862,7 +863,10 @@ def _fake_autofill(tx, client):
     from xrpl.models.transactions import NFTokenMint as _M
     d = tx.to_dict()
     d.pop("transaction_type", None)
-    return _M(**{**d, "fee": "12", "sequence": 1,
+    # Faithful to xrpl-py 5.2.0: autofill keeps a fee the proposer
+    # already set (fix round 1, F4 presets the rule fee before
+    # autofill) and only fills one when unset.
+    return _M(**{**d, "fee": d.get("fee") or "12", "sequence": 1,
                  "last_ledger_sequence": 999})
 
 
@@ -890,14 +894,32 @@ class _FakePinner:
         return "bafyfakemetacid"
 
 
+class _FeeClient:
+    """Answers the proposer's own fee RPC with the standard 10/10
+    shape. The fee-estimation fix (2026-12-07) makes propose() call
+    the fee RPC itself and refuse without it — the polluted median
+    in this answer (5000) must be ignored; the rule fee is 20."""
+
+    def request(self, req):
+        from xrpl.models.requests import Fee as _FeeReq
+        assert isinstance(req, _FeeReq), f"unexpected request {req!r}"
+
+        class _R:
+            result = {"drops": {"base_fee": "10",
+                                "open_ledger_fee": "10",
+                                "median_fee": "5000"}}
+        return _R()
+
+
 cfg5 = {"network": "testnet", "address": ACCT}
-h5 = T.pin_and_propose_stage(rec["stage_id"], cfg5, None,
+h5 = T.pin_and_propose_stage(rec["stage_id"], cfg5, _FeeClient(),
                              pinner=_FakePinner())
 prop5 = json.loads((C.PROPOSALS_DIR / f"{h5}.json").read_text())
 want_uri = "ipfs://bafyfakemetacid".encode("utf-8").hex().upper()
 check("pin-and-propose proposes the mint",
       prop5["action"] == "nft-mint" and prop5["tx"]["URI"] == want_uri
       and prop5["tx"]["TransferFee"] == 10000
+      and prop5["tx"]["Fee"] == "20"
       and prop5["proposal_hash"] == h5)
 
 # the Pinata secret must not leak into proposals or the audit log
@@ -915,7 +937,7 @@ class _LeakPinner(_FakePinner):
 png3 = _make_png(media / "art3.png", b"\x02" * 64)
 rec3 = T.stage_artwork(str(png3), "Leak Test", "", 1000, 0,
                        account=ACCT, media_dir=str(media))
-h_leak = T.pin_and_propose_stage(rec3["stage_id"], cfg5, None,
+h_leak = T.pin_and_propose_stage(rec3["stage_id"], cfg5, _FeeClient(),
                                  pinner=_LeakPinner("Leak Test", ""))
 leak_prop = (C.PROPOSALS_DIR / f"{h_leak}.json").read_text()
 audit_txt = C.AUDIT_PATH.read_text() if C.AUDIT_PATH.exists() else ""

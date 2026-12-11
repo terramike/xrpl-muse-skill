@@ -107,7 +107,7 @@ with tempfile.TemporaryDirectory() as td:
     # --- 1. --to resolution (CLI level, propose stubbed: no network) ---
     captured = {}
 
-    def fake_propose(tx, client, cfg, action, lines):
+    def fake_propose(tx, client, cfg, action, lines, **_fee_kw):
         captured.clear()
         txd = tx.to_xrpl() if hasattr(tx, "to_xrpl") else tx
         captured.update(tx=txd, action=action, lines=list(lines))

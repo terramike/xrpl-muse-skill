@@ -360,10 +360,18 @@ check("confirmed opt-in persisted 0600",
 # ---------- opt-in flow: not on-ledger -> proposes, does NOT record ----------
 
 fresh()
+# F1 bound (allowlist spec §6.2): DW is a CUSTOM opt-in pair, so the
+# flow may proceed only because the exact pair is already listed here
+# (as if via the allowlist ceremony). The unbounded direct add this
+# fixture originally relied on is the behavior F1 removed; the
+# stop-and-name-the-ceremony case is covered in test_allowlist.
 C.POLICY_PATH.write_text(json.dumps({"policy_version": C.POLICY_VERSION,
                                      "spend_limits": {"XRP": {"per_tx": "25",
                                                               "per_day": "100"}},
-                                     "destination_allowlist": []}))
+                                     "destination_allowlist": [
+                                         {"address": DW,
+                                          "destination_tag": 777,
+                                          "added_at": 1700000000}]}))
 os.chmod(C.POLICY_PATH, 0o600)
 prof = C.default_profile()
 gw = C.load_giveaway_config(DW)
@@ -371,7 +379,7 @@ client = FakeClient(tx_pages={USER: [[]]})  # no opt-in anywhere
 proposed = {}
 
 
-def fake_propose(tx, client_arg, cfg_arg, kind, summary_lines):
+def fake_propose(tx, client_arg, cfg_arg, kind, summary_lines, **_fee_kw):
     proposed["tx"] = tx
     proposed["kind"] = kind
     return "deadbeef" * 8

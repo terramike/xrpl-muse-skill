@@ -437,7 +437,7 @@ with tempfile.TemporaryDirectory() as td:
     real_propose = T.propose
     proposed = {}
 
-    def fake_propose(tx, client, cfg_, action, summary_lines):
+    def fake_propose(tx, client, cfg_, action, summary_lines, **_fee_kw):
         proposed["tx"] = tx
         proposed["summary"] = "\n".join(summary_lines)
         return "deadbeef" * 8

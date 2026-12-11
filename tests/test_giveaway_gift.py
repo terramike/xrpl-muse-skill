@@ -366,8 +366,8 @@ fake = FakeClient(tx_pages={DW.classic_address: opt_page,
 
 proposed = {}
 T.get_client = lambda network: fake
-T.propose = lambda tx, client, cfg, action, lines: proposed.update(
-    tx=tx, cfg=cfg, action=action, lines=lines)
+T.propose = lambda tx, client, cfg, action, lines, **_fee_kw: (
+    proposed.update(tx=tx, cfg=cfg, action=action, lines=lines))
 
 
 def gift_args(**kw):

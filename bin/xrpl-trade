@@ -40,6 +40,7 @@ nft-list proposes an XRP-denominated sell offer.
 """
 import argparse
 import asyncio
+import dataclasses
 import hashlib
 import hmac
 import json
@@ -220,8 +221,63 @@ def fmt_amt(a):
 
 # ---------- ceremony ----------
 
-def propose(tx, client, cfg, action, summary_lines):
-    """Autofill, hash into a bound envelope, save. Never submits."""
+def _positive_drops(value):
+    """argparse type for --fee / --max-fee: a positive integer number
+    of drops. Non-integer or <= 0 values are refused at parse time
+    (design note §5)."""
+    try:
+        n = int(value)
+    except (TypeError, ValueError):
+        raise argparse.ArgumentTypeError(
+            f"{value!r} is not an integer number of drops")
+    if n <= 0:
+        raise argparse.ArgumentTypeError(
+            "fee values must be a positive number of drops")
+    return n
+
+
+def add_fee_args(p_):
+    """The --fee / --max-fee propose options (fee-estimation fix),
+    accepted by every proposing subcommand and threaded into
+    propose(). Both are in drops."""
+    p_.add_argument("--fee", type=_positive_drops, default=None,
+                    help="exact proposal fee in drops (override; must "
+                         "be >= the current base fee and <= the "
+                         "policy fee cap)")
+    p_.add_argument("--max-fee", type=_positive_drops, default=None,
+                    help="fee ceiling in drops: refuse if the rule "
+                         "fee exceeds it (never raises the fee)")
+
+
+def propose(tx, client, cfg, action, summary_lines, fee_override=None,
+            max_fee=None):
+    """Set the fee from ONE validated fee quote, autofill the rest,
+    hash into a bound envelope, save. Never submits."""
+    # P1-1 approval binding: the proposal is bound to the signing profile
+    # (account+network+credential+policy+state) and the exact policy digest
+    # the human reviews against. The signer rejects cross-profile use.
+    # Resolved BEFORE the fee and BEFORE autofill: the fee cap comes
+    # from the bound profile's policy (for gifts, the giveaway policy —
+    # resolve_proposal_profile already special-cases the gift action),
+    # and the account is the builder-set field on the transaction.
+    prof_name, _prof, _ppath, pdigest = C.resolve_proposal_profile(
+        cfg["network"], tx.to_dict()["account"], action)
+    # Fee-estimation fix (design note 2026-12-07) + fix round 1, F4:
+    # the fee is computed from the proposer's own fee RPC by the
+    # standalone rule (validated inputs; median_fee never read) and is
+    # SET on the transaction BEFORE autofill runs. xrpl-py 5.2.0's
+    # autofill computes a fee only for a transaction that does not
+    # already carry one (xrpl/asyncio/transaction/main.py: `if "fee"
+    # not in transaction_json`), so with the rule fee preset, autofill
+    # fills only the remaining fields (sequence, last ledger sequence,
+    # network id) and makes NO fee request of its own. Exactly one fee
+    # quote exists — the validated one — and save_proposal hash-binds
+    # it. (Before F4, autofill ran first and consumed its own
+    # median-derived quote, which the rule then overwrote: two quotes,
+    # one of them unvalidated.)
+    fee_drops, fee_line = _standalone_proposal_fee(
+        client, str(_ppath), fee_override=fee_override, max_fee=max_fee)
+    tx = dataclasses.replace(tx, fee=str(fee_drops))
     filled = autofill(tx, client)
     txd = filled.to_xrpl()  # PascalCase wire format (to_dict() is snake_case)
     # Unsigned proposals must not carry signature material — autofill adds
@@ -234,6 +290,7 @@ def propose(tx, client, cfg, action, summary_lines):
         f"action:   {action}",
         *summary_lines,
         f"fee:      {drops_to_xrp(txd['Fee'])} XRP",
+        fee_line,
         f"sequence: {txd['Sequence']}",
         f"last_ledger: {txd.get('LastLedgerSequence', 'n/a')}",
     ]
@@ -241,11 +298,6 @@ def propose(tx, client, cfg, action, summary_lines):
         exp = time.strftime("%Y-%m-%dT%H:%M:%SZ",
                             time.gmtime(txd["Expiration"] + C.RIPPLE_EPOCH))
         lines.append(f"expires:  {exp}")
-    # P1-1 approval binding: the proposal is bound to the signing profile
-    # (account+network+credential+policy+state) and the exact policy digest
-    # the human reviews against. The signer rejects cross-profile use.
-    prof_name, _prof, _ppath, pdigest = C.resolve_proposal_profile(
-        cfg["network"], txd["Account"], action)
     h, _ = C.save_proposal(txd, cfg["network"], txd["Account"], action,
                            profile=prof_name, policy_sha256=pdigest)
     print("=" * 60)
@@ -596,7 +648,9 @@ def cmd_buy(args, cfg, client):
             [f"side:   BUY {amt} {base}",
              f"price:  {price} {quote} per {base}",
              f"max spend: {cost} {quote}",
-             *safety_lines(args, base, bi, quote, qi)])
+             *safety_lines(args, base, bi, quote, qi)],
+            fee_override=getattr(args, "fee", None),
+            max_fee=getattr(args, "max_fee", None))
 
 
 def cmd_sell(args, cfg, client):
@@ -610,7 +664,9 @@ def cmd_sell(args, cfg, client):
             [f"side:   SELL {amt} {base}",
              f"price:  {price} {quote} per {base}",
              f"min proceeds: {proceeds} {quote}",
-             *safety_lines(args, base, bi, quote, qi)])
+             *safety_lines(args, base, bi, quote, qi)],
+            fee_override=getattr(args, "fee", None),
+            max_fee=getattr(args, "max_fee", None))
 
 
 def cmd_trustline(args, cfg, client):
@@ -629,13 +685,283 @@ def cmd_trustline(args, cfg, client):
                   limit_amount=iou_amount(currency, issuer, limit))
     propose(tx, client, cfg, "trustline",
             [f"token:  {currency}.{issuer}",
-             f"limit:  {limit}"])
+             f"limit:  {limit}"],
+            fee_override=getattr(args, "fee", None),
+            max_fee=getattr(args, "max_fee", None))
 
 
 def cmd_cancel(args, cfg, client):
     acct = need_account(cfg)
     tx = OfferCancel(account=acct, offer_sequence=int(args.seq))
-    propose(tx, client, cfg, "cancel", [f"offer seq: {args.seq}"])
+    propose(tx, client, cfg, "cancel", [f"offer seq: {args.seq}"],
+            fee_override=getattr(args, "fee", None),
+            max_fee=getattr(args, "max_fee", None))
+
+
+def _batch_inner_wire(spec, account):
+    """Build ONE Batch inner wire dict from a JSON inner spec, reusing
+    the standalone builders (build_offer_tx / Payment / OfferCancel) so
+    inner construction can never drift from the standalone commands.
+    The wire is then normalized to inner form (spec §2): Fee "0", empty
+    SigningPubKey, tfInnerBatchTxn as the ONLY flag, no
+    LastLedgerSequence (the outer carries it). Sequence is assigned by
+    cmd_batch (outer Sequence + position)."""
+    from types import SimpleNamespace
+    action = spec.get("action")
+    if action in ("buy", "sell"):
+        ns = SimpleNamespace(pair=spec.get("pair"), base=spec.get("base"),
+                             quote=spec.get("quote"),
+                             base_issuer=spec.get("base_issuer"),
+                             quote_issuer=spec.get("quote_issuer"))
+        base, bi, quote, qi = C.resolve_pair(ns)
+        amt = C.dec(str(spec["amount"]), "amount")
+        price = C.dec(str(spec["price"]), "price")
+        tx = build_offer_tx(account, base, bi, quote, qi, amt, price,
+                            action, int(spec.get("expires_in", 3600)))
+        wire = tx.to_xrpl()
+    elif action == "send":
+        dest, tag = resolve_destination(
+            spec["to"], spec.get("destination_tag"))
+        amt = C.dec(str(spec["amount"]), "amount")
+        amount = make_amount(str(spec.get("ccy", "XRP")).upper(),
+                             spec.get("issuer"), amt)
+        tx = Payment(account=account, destination=dest, amount=amount,
+                     destination_tag=tag)
+        wire = tx.to_xrpl()
+    elif action == "cancel":
+        tx = OfferCancel(account=account,
+                         offer_sequence=int(spec["seq"]))
+        wire = tx.to_xrpl()
+    else:
+        sys.exit(f"batch inner action {action!r} is not one of "
+                 f"buy/sell/send/cancel — refusing")
+    for f in ("TxnSignature", "Sequence", "Fee", "LastLedgerSequence"):
+        wire.pop(f, None)
+    wire["Fee"] = "0"
+    wire["SigningPubKey"] = ""
+    wire["Flags"] = C.TF_INNER_BATCH_TXN
+    return wire
+
+
+def propose_wire(txd, cfg, action, summary_lines):
+    """propose() for a hand-assembled wire dict (Batch): the same
+    hash-bound envelope, profile binding, and ceremony printout as the
+    model-based path. Never submits."""
+    lines = [
+        f"network:  {cfg['network']}",
+        f"account:  {txd['Account']}",
+        f"action:   {action}",
+        *summary_lines,
+        f"fee:      {drops_to_xrp(txd['Fee'])} XRP",
+        f"sequence: {txd['Sequence']}",
+        f"last_ledger: {txd.get('LastLedgerSequence', 'n/a')}",
+    ]
+    prof_name, _prof, _ppath, pdigest = C.resolve_proposal_profile(
+        cfg["network"], txd["Account"], action)
+    h, _ = C.save_proposal(txd, cfg["network"], txd["Account"], action,
+                           profile=prof_name, policy_sha256=pdigest)
+    print("=" * 60)
+    print("PROPOSAL — review carefully. Nothing has been submitted.")
+    print("=" * 60)
+    for ln in lines:
+        print("  " + ln)
+    print("=" * 60)
+    print(f"proposal hash: {h}")
+    print(f"\nA HUMAN must review the hash above, then run:")
+    print(f"  bound profile: {prof_name} (policy sha256 {pdigest[:16]}…)")
+    if prof_name == "adhoc-testnet":
+        print(f"  xrpl-sign --hash {h} --approve")
+    else:
+        print(f"  xrpl-sign --profile {prof_name} --hash {h} --approve")
+    print(f"\nFull autofilled transaction saved to:\n"
+          f"  {C.PROPOSALS_DIR / (h + '.json')}")
+    return h
+
+
+def _bound_policy_fee_cap(policy_path, what="a batch"):
+    """The fee cap (max_fee_drops) from the bound profile's policy file.
+
+    Spec §3 (SOL Phase 1 closeout, 2026-12-04): the proposer must STOP
+    when it cannot obtain a valid cap. An unreadable or unparseable
+    policy file, a missing max_fee_drops, or a value that is not an
+    integer in [1, 1_000_000_000] (the bounds the signer's own
+    _policy_int enforces) all refuse the proposal — the signer's
+    independent cap check is unchanged, but a proposer that cannot
+    state the cap must not build bytes whose fee it has not checked.
+    Shared by the Batch proposer (what="a batch", the default) and the
+    standalone fee rule (what="a proposal"). Exits via sys.exit on any
+    failure; returns the cap in drops."""
+    try:
+        raw = Path(policy_path).read_text()
+    except OSError as e:
+        sys.exit(f"cannot read the bound policy file {policy_path} "
+                 f"({e}) — refusing to propose {what}: no fee cap "
+                 f"can be obtained")
+    try:
+        pol = json.loads(raw)
+    except json.JSONDecodeError as e:
+        sys.exit(f"the bound policy file {policy_path} is not valid "
+                 f"JSON ({e}) — refusing to propose {what}: no fee "
+                 f"cap can be obtained")
+    cap = pol.get("max_fee_drops") if isinstance(pol, dict) else None
+    if (isinstance(cap, bool) or not isinstance(cap, int)
+            or not (1 <= cap <= 1_000_000_000)):
+        sys.exit(f"the bound policy file {policy_path} carries no "
+                 f"valid max_fee_drops (found {cap!r}) — refusing to "
+                 f"propose {what}: no fee cap can be obtained")
+    return cap
+
+
+def _standalone_proposal_fee(client, policy_path, fee_override=None,
+                             max_fee=None):
+    """The standalone fee rule (fee-estimation fix; design note
+    2026-12-07, §9 decisions locked by Mike): the proposer issues its
+    own `fee` RPC and sets Fee = 2 x max(open_ledger_fee, base_fee),
+    whole drops. `median_fee` is never read, and autofill's
+    median-derived fee is never a fallback — a failed or garbage fee
+    RPC stops the proposal. The cap comes from the bound profile's
+    policy (the Batch discipline: stop if unobtainable, refuse —
+    never clamp — above it).
+
+    --fee N is an exact override, bounded below by base_fee and above
+    by the policy cap and by --max-fee when both are given; it still
+    requires a working fee RPC (the floor check needs base_fee).
+    --max-fee N is a pure ceiling on the rule fee; it never raises a
+    fee. Returns (fee_drops, derivation_line) for the review printout.
+    Exits via sys.exit on any refusal."""
+    from xrpl.models.requests import Fee as FeeReq
+    try:
+        drops = client.request(FeeReq()).result["drops"]
+        open_raw = drops["open_ledger_fee"]
+        base_raw = drops["base_fee"]
+    except Exception as e:  # noqa: BLE001 — any fee-RPC failure stops
+        sys.exit(f"fee RPC failed ({e}) — refusing to propose: no "
+                 f"fee can be computed, and no fallback fee is used")
+    try:
+        _open_d, base_d = C.validated_fee_inputs(open_raw, base_raw)
+    except C.FeeInputError as e:
+        sys.exit(f"fee RPC returned unusable values ({e}) — "
+                 f"refusing to propose")
+    rule_fee = C.standalone_fee_drops(open_raw, base_raw)
+    cap = _bound_policy_fee_cap(policy_path, what="a proposal")
+    if fee_override is not None:
+        if Decimal(fee_override) < base_d:
+            sys.exit(f"--fee {fee_override} drops is below the "
+                     f"current base fee {base_raw} — it can never "
+                     f"validate; refusing")
+        if fee_override > cap:
+            sys.exit(f"--fee {fee_override} drops exceeds the policy "
+                     f"fee cap {cap} — refusing (the fee is never "
+                     f"clamped)")
+        if max_fee is not None and fee_override > max_fee:
+            sys.exit(f"--fee {fee_override} drops exceeds --max-fee "
+                     f"{max_fee} — refusing")
+        return fee_override, (
+            f"fee rule: --fee override {fee_override} drops "
+            f"(rule fee would be {rule_fee}: 2 x max(open "
+            f"{open_raw}, base {base_raw}))")
+    if rule_fee > cap:
+        sys.exit(f"standalone fee {rule_fee} drops exceeds the "
+                 f"policy fee cap {cap} — refusing (the fee is "
+                 f"never clamped)")
+    if max_fee is not None and rule_fee > max_fee:
+        sys.exit(f"rule fee {rule_fee} drops exceeds --max-fee "
+                 f"{max_fee} — refusing (--max-fee is a ceiling; "
+                 f"it never raises a fee)")
+    return rule_fee, (f"fee rule: 2 x max(open {open_raw}, base "
+                      f"{base_raw}) = {rule_fee} drops")
+
+
+def cmd_batch(args, cfg, client):
+    """PROPOSE a Batch (XLS-56): 2-4 inners, tfAllOrNothing, ONE proposal.
+
+    Inners are repeated --inner '<json>' specs mirroring the standalone
+    commands:
+      {"action":"send","to":"r...","amount":"5","ccy":"XRP"}
+      {"action":"buy","pair":"XRP/RLUSD","amount":"10","price":"0.9",
+       "expires_in":3600}     ("sell" takes the same fields)
+      {"action":"cancel","seq":12345}
+    The outer is assembled as a raw wire dict and validated by the same
+    wire validator the signer runs (spec §3/§4) BEFORE any SDK
+    conversion; the SDK round-trip must be byte-stable; the fee follows
+    the §3 rule and is REFUSED (never clamped) above the policy fee cap.
+    Nothing is submitted — the batch goes through the ordinary
+    propose → approve → sign ceremony as one proposal."""
+    acct = need_account(cfg)
+    specs = []
+    for raw in args.inner:
+        try:
+            spec = json.loads(raw)
+        except json.JSONDecodeError as e:
+            sys.exit(f"--inner is not valid JSON: {e}")
+        if not isinstance(spec, dict):
+            sys.exit("--inner must be a JSON object")
+        specs.append(spec)
+    if not (C.BATCH_MIN_INNERS <= len(specs) <= C.BATCH_MAX_INNERS):
+        sys.exit(f"a v1 batch needs {C.BATCH_MIN_INNERS}.."
+                 f"{C.BATCH_MAX_INNERS} inners, got {len(specs)}")
+
+    from xrpl.models.requests import AccountInfo, Fee as FeeReq
+    from xrpl.models.requests import Ledger as LedgerReq
+    from xrpl.models.transactions import Transaction as TxModel
+    acct_info = client.request(
+        AccountInfo(account=acct)).result["account_data"]
+    outer_seq = int(acct_info["Sequence"])
+    inners = []
+    for i, spec in enumerate(specs):
+        wire = _batch_inner_wire(spec, acct)
+        wire["Sequence"] = outer_seq + i + 1
+        inners.append({"RawTransaction": wire})
+    outer = {"Account": acct, "TransactionType": "Batch",
+             "Flags": C.BATCH_MODE_ALL_OR_NOTHING,
+             "RawTransactions": inners}
+    # The §3 fee rule: (N + 2) x max(open_ledger_fee, base_fee), from the
+    # fee RPC at proposal time, bound into the approved bytes.
+    fee_res = client.request(FeeReq()).result["drops"]
+    fee_drops = C.batch_fee_drops(len(inners),
+                                  fee_res["open_ledger_fee"],
+                                  fee_res["base_fee"])
+    # The cap comes from the bound profile's policy file. If no valid
+    # cap can be obtained the proposer stops (spec §3); a computed fee
+    # above the cap is refused, never clamped.
+    _pn, prof, _ppath, _pd = C.resolve_proposal_profile(
+        cfg["network"], acct, "batch")
+    policy_path = (prof or {}).get("policy_path") or str(C.POLICY_PATH)
+    cap = _bound_policy_fee_cap(policy_path)
+    if fee_drops > cap:
+        sys.exit(f"batch fee {fee_drops} drops exceeds the policy fee "
+                 f"cap {cap} — refusing (the fee is never clamped)")
+    outer["Fee"] = str(fee_drops)
+    outer["Sequence"] = outer_seq
+    cur = int(client.request(
+        LedgerReq(ledger_index="validated")).result["ledger_index"])
+    outer["LastLedgerSequence"] = cur + 20
+    problems = C.validate_batch_wire(outer)
+    if problems:
+        for p in problems:
+            print(f"  ✗ {p}")
+        sys.exit("batch wire validation failed — nothing proposed")
+    try:
+        roundtrip = TxModel.from_xrpl(outer).to_xrpl()
+    except Exception as e:  # noqa: BLE001
+        sys.exit(f"SDK rejected the batch wire: {e}")
+    roundtrip.pop("SigningPubKey", None)
+    roundtrip.pop("TxnSignature", None)
+    if C.tx_binary(roundtrip) != C.tx_binary(outer):
+        sys.exit("SDK round-trip changed the batch bytes — refusing "
+                 "to propose")
+    # Render every inner from the exact bytes being proposed (spec §7
+    # fixture 6): the human reviews the legs, not a summary of them.
+    try:
+        rendered = C.describe_tx(outer, "batch")
+    except C.ProposalError as e:
+        sys.exit(f"batch cannot be rendered for review: {e}")
+    lines = [f"inners:   {len(inners)} (tfAllOrNothing)",
+             f"fee rule: ({len(inners)} + 2) x max(open "
+             f"{fee_res['open_ledger_fee']}, base "
+             f"{fee_res['base_fee']}) = {fee_drops} drops",
+             *rendered[1:-3]]  # skip describe's type line + fee trailer
+    propose_wire(outer, cfg, "batch", lines)
 
 
 def resolve_destination(to: str, cli_tag):
@@ -672,7 +998,9 @@ def cmd_send(args, cfg, client):
     else:
         lines.append("dest tag: NONE — if the recipient is an exchange, "
                      "funds may not be credited. Use --destination-tag.")
-    propose(tx, client, cfg, "send", lines)
+    propose(tx, client, cfg, "send", lines,
+            fee_override=getattr(args, "fee", None),
+            max_fee=getattr(args, "max_fee", None))
 
 
 # ---------- NFT mint: two-step pin flow (v0.6.0 item 5; P1-4 digest-bound) ----------
@@ -920,7 +1248,8 @@ def load_stage_record(stage_id):
     return rec
 
 
-def pin_and_propose_stage(stage_id, cfg, client, pinner=None):
+def pin_and_propose_stage(stage_id, cfg, client, pinner=None,
+                          fee_override=None, max_fee=None):
     """Pin the staged artwork + metadata, then propose the NFTokenMint.
 
     The approval-gated step: the human reviewed the stage record and ran
@@ -1059,7 +1388,8 @@ def pin_and_propose_stage(stage_id, cfg, client, pinner=None):
         summary.append("attribution: omitted (--no-attribution)")
     summary.append("note:     the ledger stores the URI, not the art - "
                    "keep the IPFS pin alive")
-    return propose(tx, client, cfg, "nft-mint", summary)
+    return propose(tx, client, cfg, "nft-mint", summary,
+                   fee_override=fee_override, max_fee=max_fee)
 
 
 def _parse_meta_args(meta_args):
@@ -1203,7 +1533,9 @@ def cmd_nft_stage(args, cfg, client):
 
 def cmd_nft_pin_and_propose(args, cfg, client):
     """Step 2: pin the staged artwork + metadata, propose the mint."""
-    pin_and_propose_stage(args.stage, cfg, client)
+    pin_and_propose_stage(args.stage, cfg, client,
+                          fee_override=getattr(args, "fee", None),
+                          max_fee=getattr(args, "max_fee", None))
 
 
 def cmd_nft_list(args, cfg, client):
@@ -1232,7 +1564,9 @@ def cmd_nft_list(args, cfg, client):
         lines.append(f"buyer:    {dest} (PRIVATE — only they can accept)")
     else:
         lines.append("buyer:    anyone (public listing)")
-    propose(tx, client, cfg, "nft-list", lines)
+    propose(tx, client, cfg, "nft-list", lines,
+            fee_override=getattr(args, "fee", None),
+            max_fee=getattr(args, "max_fee", None))
 
 
 def provisional_spend_check(spends):
@@ -1360,7 +1694,9 @@ def cmd_nft_buy(args, cfg, client):
              f"max spend: {amount} XRP (+ fee)",
              "note:     the signer re-verifies the offer from the ledger",
              "          before signing — a cancelled/changed offer is denied",
-             *nft_safety_lines(args, nft_id, amount)])
+             *nft_safety_lines(args, nft_id, amount)],
+            fee_override=getattr(args, "fee", None),
+            max_fee=getattr(args, "max_fee", None))
 
 
 def cmd_nft_bid(args, cfg, client):
@@ -1394,7 +1730,9 @@ def cmd_nft_bid(args, cfg, client):
              f"seller:   {seller} (only they can accept)",
              "note:     policy must enable nft.allow_buy_offers for this to "
              "sign",
-             *nft_safety_lines(args, nid.upper(), price)])
+             *nft_safety_lines(args, nid.upper(), price)],
+            fee_override=getattr(args, "fee", None),
+            max_fee=getattr(args, "max_fee", None))
 
 
 def cmd_nft_send(args, cfg, client):
@@ -1445,7 +1783,9 @@ def cmd_nft_send(args, cfg, client):
         lines.append(f"favorite: {fav_name}")
     lines.append("note:     the recipient must accept the offer before it "
                  "expires — nothing moves until they do")
-    propose(tx, client, cfg, "nft-send", lines)
+    propose(tx, client, cfg, "nft-send", lines,
+            fee_override=getattr(args, "fee", None),
+            max_fee=getattr(args, "max_fee", None))
 
 
 def _add_favorite_entry(name, address, kind, note, label, verb="favorite"):
@@ -1486,6 +1826,44 @@ def _add_favorite_entry(name, address, kind, note, label, verb="favorite"):
     C.save_favorites(favs)
     shown = f" ({label})" if label else ""
     print(f"{verb} {name!r}{shown} → {address} [{kind}]")
+
+
+def cmd_allowlist(args):
+    """The allowlist change ceremony (allowlist spec v0.5): add/remove
+    record ONE pending change under a hash; approve applies exactly
+    that change; list/cancel are housekeeping. The engine lives in
+    xrpl_common (allowlist_propose / allowlist_approve /
+    allowlist_cancel / allowlist_list) and returns (exit_code, lines).
+    There is no bypass: nothing here writes policy.json except
+    approve, and approve applies only the recorded change."""
+    if args.allowlist_cmd == "add":
+        code, lines = C.allowlist_propose(
+            "add", args.address, args.destination_tag, args.label)
+    elif args.allowlist_cmd == "remove":
+        code, lines = C.allowlist_propose(
+            "remove", args.address, args.destination_tag, None)
+    elif args.allowlist_cmd == "approve":
+        # The engine emits the re-rendered diff through this sink
+        # INSIDE its critical section, before the policy file is
+        # replaced (spec §4.3 step 6 before step 7; fix round 1,
+        # F3a) — flushed line by line, so the operator reads the
+        # snapshot's diff while the old policy is still on disk. The
+        # lines the engine RETURNS are then only the outcome.
+        def _emit_diff(diff_lines):
+            for ln in diff_lines:
+                print(ln, flush=True)
+
+        code, lines = C.allowlist_approve(args.hash, emit=_emit_diff)
+    elif args.allowlist_cmd == "cancel":
+        code, lines = C.allowlist_cancel()
+    elif args.allowlist_cmd == "list":
+        code, lines = C.allowlist_list()
+    else:
+        sys.exit(f"unknown allowlist subcommand {args.allowlist_cmd!r}")
+    for ln in lines:
+        print(ln)
+    if code:
+        sys.exit(code)
 
 
 def cmd_favorites(args):
@@ -2737,31 +3115,37 @@ def generate_wallet_into_config(network, force=False):
 
     Prints nothing. Refuses to overwrite an already-stored seed unless
     force is set.
+
+    The whole read-check-write runs through the shared locked pattern
+    (allowlist spec §5.4): the seed-overwrite refusal is decided on the
+    fresh in-lock read, and a read-only transition that landed while
+    the wallet was being generated is preserved, never reverted.
+    Generation itself is CPU-only (no prompt, no network), so it may
+    sit inside the critical section.
     """
     from xrpl.wallet import Wallet
-    cfg = {}
-    if C.CONFIG_PATH.exists():
-        cfg = json.loads(C.CONFIG_PATH.read_text())
-    if cfg.get("seed") and not force:
-        sys.exit("a wallet seed is already stored in ~/.xrpl/config.json — "
-                 "refusing to overwrite. Use `xrpl-trade wallet create --force` "
-                 "to replace it (treat the old wallet as burned if its seed "
-                 "was ever exposed).")
-    wallet = Wallet.create()  # ed25519 in this xrpl-py
-    # Belt and braces: the seed must derive the address we report.
-    if Wallet.from_seed(wallet.seed).classic_address != wallet.classic_address:
-        sys.exit("internal error: generated seed does not derive its address")
-    address = wallet.classic_address
-    seed = wallet.seed
-    del wallet
-    cfg.update({"seed": seed, "address": address, "network": network})
-    C.default_read_only_for_new_config(cfg)  # fresh installs: read-only
-    del seed
-    C.XRPL_DIR.mkdir(parents=True, exist_ok=True)
-    tmp = C.CONFIG_PATH.with_name(C.CONFIG_PATH.name + ".tmp")
-    tmp.write_text(json.dumps(cfg, indent=2) + "\n")
-    os.chmod(tmp, 0o600)
-    os.replace(tmp, C.CONFIG_PATH)
+    result = {}
+
+    def _apply(cfg):
+        if cfg.get("seed") and not force:
+            sys.exit("a wallet seed is already stored in ~/.xrpl/config.json — "
+                     "refusing to overwrite. Use `xrpl-trade wallet create --force` "
+                     "to replace it (treat the old wallet as burned if its seed "
+                     "was ever exposed).")
+        wallet = Wallet.create()  # ed25519 in this xrpl-py
+        # Belt and braces: the seed must derive the address we report.
+        if Wallet.from_seed(wallet.seed).classic_address != wallet.classic_address:
+            sys.exit("internal error: generated seed does not derive its address")
+        result["address"] = wallet.classic_address
+        seed = wallet.seed
+        del wallet
+        cfg.update({"seed": seed, "address": result["address"],
+                    "network": network})
+        C.default_read_only_for_new_config(cfg)  # fresh installs: read-only
+        del seed
+
+    C.update_config_under_lock(_apply)
+    address = result["address"]
     C.audit("wallet_create", None, None, network, address, "stored",
             note="seed stored 0600, never displayed")
     return address
@@ -3337,11 +3721,11 @@ def cmd_wallet(args, cfg):
             sys.exit("backup NOT confirmed — the seed was displayed once and "
                      "will not be shown again by this command. Run `xrpl-trade "
                      "wallet backup` again when you are ready to write it down.")
-        cfg["seed_backed_up"] = True
-        tmp = C.CONFIG_PATH.with_name(C.CONFIG_PATH.name + ".tmp")
-        tmp.write_text(json.dumps(cfg, indent=2) + "\n")
-        os.chmod(tmp, 0o600)
-        os.replace(tmp, C.CONFIG_PATH)
+        # The ceremony ran OUTSIDE the lock (human think-time); only the
+        # one-key write takes it, on a fresh read (allowlist spec §5.4) —
+        # the dispatch-time cfg object is never written back.
+        C.update_config_under_lock(
+            lambda fresh: fresh.__setitem__("seed_backed_up", True))
         print("Backup confirmed and recorded.")
         print("Note: if you ran this through a chat assistant, this transcript")
         print("now contains the seed — for maximum safety, run backup in your")
@@ -3366,11 +3750,30 @@ def cmd_wallet(args, cfg):
                     "(type the address to confirm): ").strip()
         if ans != str(data.get("address")):
             sys.exit("confirmation did not match — seed NOT removed.")
-        data.pop("seed", None)
-        tmp = target + ".tmp"
-        open(tmp, "w").write(json.dumps(data, indent=2) + "\n")
-        os.chmod(tmp, 0o600)
-        os.replace(tmp, target)
+        if Path(target).resolve() == C.CONFIG_PATH.resolve():
+            # Default config: the locked pattern, and the removal is
+            # RE-VERIFIED inside the lock against the file's CURRENT
+            # contents (allowlist spec §5.4) — if the file changed
+            # since the operator confirmed, a different seed could now
+            # sit under the confirmed address; never delete on a stale
+            # confirmation.
+            confirmed_seed = data.get("seed")
+            confirmed_address = data.get("address")
+
+            def _apply(fresh):
+                if (fresh.get("seed") != confirmed_seed
+                        or fresh.get("address") != confirmed_address):
+                    sys.exit("config changed since the confirmation — "
+                             "seed NOT removed; re-run to re-confirm.")
+                fresh.pop("seed", None)
+
+            C.update_config_under_lock(_apply)
+        else:
+            data.pop("seed", None)
+            tmp = target + ".tmp"
+            open(tmp, "w").write(json.dumps(data, indent=2) + "\n")
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, target)
         print(f"seed removed from {target}. Mainnet signing is now unblocked")
         print("(via --profile with vault injection).")
         C.audit("wallet_forget_seed", None, None,
@@ -3550,11 +3953,10 @@ def cmd_autopilot(args, cfg):
                 "recommended)? (Y/n): ").strip().lower()
             if again in ("", "y", "yes") and backup_ceremony(seed, address):
                 backed_up = True
-                cfg["seed_backed_up"] = True
-                tmp = C.CONFIG_PATH.with_name(C.CONFIG_PATH.name + ".tmp")
-                tmp.write_text(json.dumps(cfg, indent=2) + "\n")
-                os.chmod(tmp, 0o600)
-                os.replace(tmp, C.CONFIG_PATH)
+                # One-key write on a fresh in-lock read (allowlist spec
+                # §5.4) — never the dispatch-time cfg object.
+                C.update_config_under_lock(
+                    lambda fresh: fresh.__setitem__("seed_backed_up", True))
                 print("Backup confirmed and recorded.")
 
         C.write_autopilot_state(address, network, seed,
@@ -3622,23 +4024,24 @@ def cmd_setup(_args):
     address = input("classic address (r...): ").strip()
     if not C.is_valid_classic_address(address):
         sys.exit("not a valid XRPL classic address (base58 checksum failed)")
-    cfg = {}
-    if C.CONFIG_PATH.exists():
-        cfg = json.loads(C.CONFIG_PATH.read_text())
-    if cfg.get("seed"):
-        # P1-2: NEVER silently delete key material. The operator must
-        # migrate it to the vault first (wallet forget-seed), with an
-        # explicit confirmation — a watch-only switch must not destroy
-        # the only copy of a seed.
-        sys.exit(f"refusing: {C.CONFIG_PATH} already holds a seed. "
-                 f"Migrate it to your vault first with "
-                 f"`xrpl-trade wallet forget-seed`, then re-run setup.")
-    cfg.update({"network": net, "address": address})
-    C.default_read_only_for_new_config(cfg)  # fresh installs: read-only
-    tmp = C.CONFIG_PATH.with_name(C.CONFIG_PATH.name + ".tmp")
-    tmp.write_text(json.dumps(cfg, indent=2) + "\n")
-    os.chmod(tmp, 0o600)
-    os.replace(tmp, C.CONFIG_PATH)
+    # The prompts above ran OUTSIDE the lock; the write itself follows
+    # the shared pattern (allowlist spec §5.4): fresh in-lock read, the
+    # no-seed condition RE-CHECKED against it (the refusal below is
+    # decided there, not on a dispatch-time snapshot), only this
+    # branch's keys updated.
+    def _apply_watch_only(fresh):
+        if fresh.get("seed"):
+            # P1-2: NEVER silently delete key material. The operator must
+            # migrate it to the vault first (wallet forget-seed), with an
+            # explicit confirmation — a watch-only switch must not destroy
+            # the only copy of a seed.
+            sys.exit(f"refusing: {C.CONFIG_PATH} already holds a seed. "
+                     f"Migrate it to your vault first with "
+                     f"`xrpl-trade wallet forget-seed`, then re-run setup.")
+        fresh.update({"network": net, "address": address})
+        C.default_read_only_for_new_config(fresh)  # fresh installs: read-only
+
+    C.update_config_under_lock(_apply_watch_only)
     print(f"\nSaved address {address} on {net} (watch-only).")
     print("Next: xrpl-sign init-policy   (creates the signer policy)")
 
@@ -3674,7 +4077,8 @@ def cmd_faucet(args, cfg, _client):
 
 # ---------- main ----------
 
-def giveaway_opt_in_flow(cfg, client, prof, gw):
+def giveaway_opt_in_flow(cfg, client, prof, gw, fee_override=None,
+                         max_fee=None):
     """The shared giveaway opt-in logic (profile init + `giveaway opt-in`).
 
     Returns a message for the caller to print. The profile is marked
@@ -3707,12 +4111,45 @@ def giveaway_opt_in_flow(cfg, client, prof, gw):
         return (f"opt-in already on-ledger: {found}\n"
                 "recorded — you're in the Friday draw")
 
-    # 2. Add the exact (donation wallet, tag) pair to the payment
+    # 2. The (donation wallet, tag) pair must be on the payment
     #    destination allowlist — the signer refuses anything not listed.
-    problem = C.add_destination_allowlist_entry(wallet, tag)
-    if problem:
-        return f"couldn't update your payment destination allowlist: {problem}"
-    print(f"  added ({wallet}, tag {tag}) to your payment destination allowlist")
+    #    F1 BOUND (allowlist spec §6.2, decision D8 as bounded): the
+    #    direct internal add is permitted ONLY for the skill's own fixed
+    #    opt-in pair (the compiled-in constants). A custom-configured
+    #    pair is NEVER written by this flow: it proceeds only if the
+    #    exact pair is already listed (via the human ceremony), and
+    #    otherwise stops here — before anything is proposed — naming
+    #    the ceremony commands.
+    if (wallet, tag) == (C.DEFAULT_DONATION_WALLET, C.DEFAULT_OPT_IN_TAG):
+        problem = C.add_destination_allowlist_entry(wallet, tag)
+        if problem:
+            return (f"couldn't update your payment destination "
+                    f"allowlist: {problem}")
+        print(f"  added ({wallet}, tag {tag}) to your payment "
+              f"destination allowlist")
+    else:
+        try:
+            _pol = C.load_policy()
+            _listed = any(
+                e.get("address") == wallet
+                and e.get("destination_tag") == tag
+                for e in _pol.get("destination_allowlist", []))
+        except SystemExit as e:
+            return (f"couldn't read your payment destination "
+                    f"allowlist: {e}")
+        if not _listed:
+            return (
+                f"the configured opt-in destination ({wallet}, tag "
+                f"{tag}) is not on your payment destination allowlist, "
+                f"and this flow never adds a custom destination itself. "
+                f"Add it with the allowlist ceremony, then re-run "
+                f"opt-in:\n"
+                f"  xrpl-trade allowlist add --address {wallet} "
+                f"--destination-tag {tag}\n"
+                f"  xrpl-trade allowlist approve --hash <hash from "
+                f"the add output>")
+        print(f"  ({wallet}, tag {tag}) is already on your payment "
+              f"destination allowlist")
 
     # 3. Propose the 1-drop opt-in through the normal ceremony: human
     #    approval still required, and the profile stays unmarked until the
@@ -3724,7 +4161,8 @@ def giveaway_opt_in_flow(cfg, client, prof, gw):
             ["opt-in:   Friday community giveaway",
              f"to:       {wallet} (donation wallet)",
              "amount:   1 drop (0.000001 XRP)",
-             f"dest tag: {tag}"])
+             f"dest tag: {tag}"],
+            fee_override=fee_override, max_fee=max_fee)
     return ("proposal created — after you approve it, re-run "
             "`xrpl-trade giveaway opt-in` to record your entry")
 
@@ -3745,7 +4183,10 @@ def cmd_giveaway(args, cfg, client):
         except C.ProfileError as e:
             sys.exit(str(e))
         prof = C.normalize_profile(raw) if raw else C.default_profile()
-        print(giveaway_opt_in_flow(cfg, client, prof, gw))
+        print(giveaway_opt_in_flow(
+            cfg, client, prof, gw,
+            fee_override=getattr(args, "fee", None),
+            max_fee=getattr(args, "max_fee", None)))
         return
 
     if cmd == "entrants":
@@ -3979,7 +4420,9 @@ def cmd_giveaway_gift(args, gw, wallet):
                          "or xrpl-sign")
             lines.append("          denies them (fail-closed)")
 
-    propose(tx, gclient, {"network": network}, C.GIFT_ACTION, lines)
+    propose(tx, gclient, {"network": network}, C.GIFT_ACTION, lines,
+            fee_override=getattr(args, "fee", None),
+            max_fee=getattr(args, "max_fee", None))
 
 
 def cmd_giveaway_setup(args, gw):
@@ -4222,18 +4665,31 @@ def main():
 
     p = sub.add_parser("buy", help="PROPOSE buy BASE with QUOTE at limit price")
     add_offer(p)
+    add_fee_args(p)
     p = sub.add_parser("sell", help="PROPOSE sell BASE for QUOTE at limit price")
     add_offer(p)
+    add_fee_args(p)
     p = sub.add_parser("trustline", help="PROPOSE a trustline")
     p.add_argument("--pair", default=None)
     p.add_argument("--currency", default="RLUSD"); p.add_argument("--issuer", default=None)
     p.add_argument("--limit", default="1000000")
+    add_fee_args(p)
     p = sub.add_parser("cancel", help="PROPOSE cancelling an open offer")
     p.add_argument("--seq", required=True, type=int)
+    add_fee_args(p)
+    p = sub.add_parser("batch", help="PROPOSE a Batch (XLS-56): 2-4 "
+                                     "inners, all-or-nothing, one proposal")
+    p.add_argument("--inner", action="append", required=True,
+                   help="one inner transaction as a JSON spec mirroring "
+                        "the standalone commands, e.g. "
+                        "{\"action\":\"send\",\"to\":\"r...\","
+                        "\"amount\":\"5\",\"ccy\":\"XRP\"} — repeat "
+                        "2-4 times")
     p = sub.add_parser("send", help="PROPOSE sending XRP or an IOU")
     p.add_argument("--to", required=True); p.add_argument("--amount", required=True)
     p.add_argument("--ccy", default="XRP"); p.add_argument("--issuer", default=None)
     p.add_argument("--destination-tag", default=None, type=int)
+    add_fee_args(p)
     p = sub.add_parser("faucet", help="fund a fresh testnet/devnet wallet")
     p.add_argument("--network", choices=["testnet", "devnet"], default=None)
     p = sub.add_parser("nft-stage", help="STAGE artwork for an NFT mint: "
@@ -4277,6 +4733,7 @@ def main():
                             "PROPOSE the mint")
     p.add_argument("--stage", required=True,
                    help="stage id printed by nft-stage")
+    add_fee_args(p)
     p = sub.add_parser("nft-list", help="PROPOSE listing an owned NFT for "
                                        "sale (XRP only, sell offer)")
     p.add_argument("--token-id", required=True,
@@ -4286,6 +4743,7 @@ def main():
                    help="optional buyer address for a private sale")
     p.add_argument("--expires-in", type=int, default=86400,
                    help="listing expiry seconds (default 86400)")
+    add_fee_args(p)
     p = sub.add_parser("nft-inventory", help="list NFTs owned by an account "
                                             "(read-only)")
     p.add_argument("address", nargs="?",
@@ -4296,6 +4754,7 @@ def main():
                    help="sell offer index (64 hex chars)")
     p.add_argument("--no-safety", action="store_true",
                    help="skip the xrpl.to NFT scam-check + floor lookup")
+    add_fee_args(p)
     p = sub.add_parser("nft-bid", help="PROPOSE a buy offer (bid) on someone "
                                       "else's NFT (XRP only)")
     p.add_argument("--token-id", required=True,
@@ -4305,6 +4764,7 @@ def main():
     p.add_argument("--price-xrp", required=True, help="bid in XRP")
     p.add_argument("--expires-in", type=int, default=86400,
                    help="bid expiry seconds (default 86400)")
+    add_fee_args(p)
     p.add_argument("--no-safety", action="store_true",
                    help="skip the xrpl.to NFT scam-check + floor lookup")
     p = sub.add_parser("nft-send", help="PROPOSE gifting an owned NFT "
@@ -4317,6 +4777,7 @@ def main():
                         "classic r-address")
     p.add_argument("--expires-in", type=int, default=86400,
                    help="transfer-offer expiry seconds (default 86400)")
+    add_fee_args(p)
     p = sub.add_parser("favorites", help="named watchlist of artist wallets "
                                          "(local, read-only)")
     fav = p.add_subparsers(dest="fav_cmd", required=True)
@@ -4355,6 +4816,36 @@ def main():
     wr.add_argument("name")
     wc.add_parser("check", help="sweep watched wallets for NEW open NFT "
                                 "offers (offers only, read-only)")
+    p = sub.add_parser("allowlist", help="manage the signer's payment "
+                                         "destination allowlist "
+                                         "(two-step ceremony, local)")
+    al = p.add_subparsers(dest="allowlist_cmd", required=True)
+    a = al.add_parser("add", help="propose adding a destination "
+                                  "(records a pending change; approve "
+                                  "applies it)")
+    a.add_argument("--address", required=True,
+                   help="classic r-address to allow")
+    a.add_argument("--destination-tag", default=None,
+                   help="destination tag (integer 0-4294967295); "
+                        "omit for a tagless destination")
+    a.add_argument("--label", default=None,
+                   help="optional display-only label (1-40 characters)")
+    r = al.add_parser("remove", help="propose removing a destination "
+                                     "(records a pending change; "
+                                     "approve applies it)")
+    r.add_argument("--address", required=True,
+                   help="classic r-address to remove")
+    r.add_argument("--destination-tag", default=None,
+                   help="destination tag (integer 0-4294967295); "
+                        "omit for a tagless destination")
+    al.add_parser("list", help="show the allowlist (full addresses, "
+                               "tags, ages, labels)")
+    ap2 = al.add_parser("approve", help="apply the pending change "
+                                        "named by its full change hash")
+    ap2.add_argument("--hash", required=True,
+                     help="the full change hash from the add/remove "
+                          "output")
+    al.add_parser("cancel", help="discard the pending allowlist change")
     p = sub.add_parser("farm", help="Farmers Union ($FARM): explainer, "
                                     "links, qualification, treasury, "
                                     "dustings board (read-only)")
@@ -4530,10 +5021,11 @@ def main():
                                         "the pot (draw only selects — it "
                                         "never sends)")
     gp = p.add_subparsers(dest="gw_cmd", required=True)
-    gp.add_parser("opt-in", help="opt in: checks for an on-ledger 1-drop "
+    o = gp.add_parser("opt-in", help="opt in: checks for an on-ledger 1-drop "
                                  "entry, otherwise PROPOSES one (human "
                                  "approval still required; recorded only "
                                  "after validation)")
+    add_fee_args(o)
     e = gp.add_parser("entrants", help="list opt-ins + eligibility "
                                        "(read-only)")
     e.add_argument("--donation-wallet", default=None,
@@ -4565,6 +5057,7 @@ def main():
                    help="donation wallet (default: ~/.xrpl/giveaway.json)")
     g.add_argument("--expires-in", type=int, default=86400,
                    help="NFT transfer offer expiry in seconds (default 86400)")
+    add_fee_args(g)
     gp.add_parser("setup", help="interactive donation-wallet setup: signer "
                                "policy + optional local seed (getpass, never "
                                "echoed)").add_argument(
@@ -4580,6 +5073,11 @@ def main():
                    help="donation wallet (default: ~/.xrpl/giveaway.json)")
 
     args = ap.parse_args()
+    if args.cmd == "allowlist":
+        # Local-only: no config, no network client needed. The engine
+        # reads config.json only for the read-only flag.
+        cmd_allowlist(args)
+        return
     if args.cmd == "favorites":
         # Local-only: no config, no network client needed.
         cmd_favorites(args)
@@ -4666,6 +5164,7 @@ def main():
         "sell": lambda: cmd_sell(args, cfg, client),
         "trustline": lambda: cmd_trustline(args, cfg, client),
         "cancel": lambda: cmd_cancel(args, cfg, client),
+        "batch": lambda: cmd_batch(args, cfg, client),
         "send": lambda: cmd_send(args, cfg, client),
         "faucet": lambda: cmd_faucet(args, cfg, client),
         "nft-stage": lambda: cmd_nft_stage(args, cfg, client),

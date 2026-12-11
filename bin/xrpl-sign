@@ -83,17 +83,21 @@ except ImportError:
 # ---------- policy ----------
 
 def cmd_init_policy(_args):
-    if C.POLICY_PATH.exists():
-        sys.exit(f"Policy already exists: {C.POLICY_PATH} (edit it directly)")
-    C.XRPL_DIR.mkdir(parents=True, exist_ok=True)
-    C.POLICY_PATH.write_text(json.dumps(C.DEFAULT_POLICY, indent=2))
-    os.chmod(C.POLICY_PATH, 0o600)
-    print(f"Wrote default policy v{C.POLICY_VERSION} to {C.POLICY_PATH}:")
-    print(json.dumps(C.DEFAULT_POLICY, indent=2))
-    print("\nMainnet is LOCKED OUT by default (network_lock=testnet).")
-    print("To allow mainnet, set \"network_lock\": \"mainnet\" — and fund a")
-    print("dedicated limited-funds wallet. Add per-asset spend_limits for")
-    print("every token you trade (assets without limits are BLOCKED).")
+    # A policy.json write: runs under the policy lock (allowlist spec
+    # §5.4) so it serializes against allowlist applies and read-only
+    # transitions.
+    with C.policy_lock():
+        if C.POLICY_PATH.exists():
+            sys.exit(f"Policy already exists: {C.POLICY_PATH} (edit it directly)")
+        C.XRPL_DIR.mkdir(parents=True, exist_ok=True)
+        C.POLICY_PATH.write_text(json.dumps(C.DEFAULT_POLICY, indent=2))
+        os.chmod(C.POLICY_PATH, 0o600)
+        print(f"Wrote default policy v{C.POLICY_VERSION} to {C.POLICY_PATH}:")
+        print(json.dumps(C.DEFAULT_POLICY, indent=2))
+        print("\nMainnet is LOCKED OUT by default (network_lock=testnet).")
+        print("To allow mainnet, set \"network_lock\": \"mainnet\" — and fund a")
+        print("dedicated limited-funds wallet. Add per-asset spend_limits for")
+        print("every token you trade (assets without limits are BLOCKED).")
 
 
 def cmd_migrate_policy(_args):
@@ -103,7 +107,17 @@ def cmd_migrate_policy(_args):
     Conservative like the v0.4 migration: operator settings are
     preserved, and allowed_tx_types is NEVER widened silently — an
     operator opts into NFTokenMint / NFTokenCreateOffer by editing the
-    list themselves."""
+    list themselves.
+
+    The whole migration runs under the policy lock (allowlist spec
+    §5.4): a migration is a policy.json write. Allowlist entries are
+    carried across verbatim on every path — labels included (spec
+    §6.3)."""
+    with C.policy_lock():
+        _migrate_policy_locked()
+
+
+def _migrate_policy_locked():
     if not C.POLICY_PATH.exists():
         sys.exit(f"No policy file at {C.POLICY_PATH}")
     old = json.loads(C.POLICY_PATH.read_text())
@@ -146,9 +160,21 @@ def cmd_migrate_policy(_args):
             "per_day": str(old.get("daily_max_xrp", 100)),
         }
     }
+    def _v2_entry(a):
+        # v2 entries are address strings; should a dict ever appear,
+        # carry its fields across — label included (spec §6.3).
+        if isinstance(a, dict):
+            e = {"address": a.get("address"),
+                 "destination_tag": a.get("destination_tag")}
+            if a.get("added_at") is not None:
+                e["added_at"] = a["added_at"]
+            if a.get("label") is not None:
+                e["label"] = a["label"]
+            return e
+        return {"address": a, "destination_tag": None}
+
     new["destination_allowlist"] = [
-        {"address": a, "destination_tag": None}
-        for a in old.get("destination_allowlist", [])
+        _v2_entry(a) for a in old.get("destination_allowlist", [])
     ]
     new["max_deviation_bps"] = old.get("max_deviation_bps", 1000)
     new["max_spread_bps"] = old.get("max_spread_bps", 1000)
@@ -383,6 +409,117 @@ def check_require_dest_tag(client, dest, tag):
     return None
 
 
+def _allowlist_denials(tx):
+    """Step-2 allowlist logic, extracted unchanged so Batch inners run
+    the IDENTICAL pair/token checks as standalone transactions (spec §4
+    parity — reuse, no parallel checker)."""
+    denials = []
+    if tx.get("TransactionType") == "OfferCreate":
+        pay_tok = C.norm_token(
+            tx["TakerPays"]["currency"] if isinstance(tx["TakerPays"], dict) else "XRP",
+            tx["TakerPays"].get("issuer") if isinstance(tx["TakerPays"], dict) else None)
+        get_tok = C.norm_token(
+            tx["TakerGets"]["currency"] if isinstance(tx["TakerGets"], dict) else "XRP",
+            tx["TakerGets"].get("issuer") if isinstance(tx["TakerGets"], dict) else None)
+        if pay_tok == get_tok:
+            denials.append("offer pays and gets are the same asset")
+        elif frozenset((pay_tok, get_tok)) not in C.approved_pair_set():
+            denials.append(
+                f"pair {{{pay_tok[0]}.{str(pay_tok[1])[:8] if pay_tok[1] else ''}, "
+                f"{get_tok[0]}.{str(get_tok[1])[:8] if get_tok[1] else ''}}} "
+                f"is not an exactly-approved pair")
+    else:
+        for ccy, iss in C.tx_tokens(tx):
+            if (ccy, iss) not in C.approved_token_set():
+                denials.append(f"token {ccy}.{str(iss)[:12]}… not in approved allowlist")
+    return denials
+
+
+def check_batch_policy(tx, policy, tracker, client):
+    """Batch (XLS-56) policy validation — spec §4.
+
+    Runs the RAW outer and every RAW inner through the standalone
+    validator's own checks with ONLY the documented inner adaptation
+    (Fee, SigningPubKey, Flags, LastLedgerSequence); every other rule is
+    the standalone rule, reused. Aggregate accounting: per-inner
+    per-transaction limits, sums by asset+issuer, outer fee once, XRP
+    per-tx cap on total XRP out (inners + fee), rolling-24h caps on the
+    aggregates — one atomic reservation is taken by the caller.
+    """
+    denials = []
+    # Wire validation FIRST (spec §4): raw shape/account/flags/sequences.
+    # Any wire problem ends here — no other check runs on a bad wire.
+    wire = C.validate_batch_wire(tx)
+    if wire:
+        return [f"Batch wire: {p}" for p in wire]
+    inners = [e["RawTransaction"] for e in tx["RawTransactions"]]
+
+    # Bound-policy allowlist, PER INNER (spec §4; SOL closeout round 2,
+    # finding 1): the wire validator enforces the fixed v1 inner type
+    # list, but each inner's type must ALSO be listed in the bound
+    # policy's own allowed_tx_types. Passing the v1 list is not
+    # enough — a policy that never opted into a type denies it as an
+    # inner exactly as it would standalone.
+    allowed = policy.get("allowed_tx_types", C.DEFAULT_ALLOWED_TX_TYPES)
+    for i, inner in enumerate(inners):
+        itype = inner.get("TransactionType")
+        if itype not in allowed:
+            denials.append(
+                f"inner #{i + 1}: type {itype} is not in the bound "
+                f"policy's allowed_tx_types — every inner must pass "
+                f"BOTH the v1 inner list and the bound policy allowlist")
+
+    # Outer amount sanity (the outer's own positive Fee) + fee cap.
+    denials.extend(f"Batch outer: {p}" for p in C.validate_amounts(tx))
+    fee_drops = int(tx.get("Fee", "0"))
+    if fee_drops > policy["max_fee_drops"]:
+        denials.append(
+            f"fee {fee_drops} drops > max {policy['max_fee_drops']}")
+
+    for i, inner in enumerate(inners):
+        label = f"inner #{i + 1}"
+        # Numeric sanity via the adapted copy (real Fee "0"/no-LLS rules
+        # are enforced by validate_batch_wire above).
+        denials.extend(f"{label}: {p}"
+                       for p in C.validate_inner_amounts(inner))
+        # Allowlist from the inner JSON itself (identical code path).
+        denials.extend(f"{label}: {d}"
+                       for d in _allowlist_denials(inner))
+        itype = inner.get("TransactionType")
+        if itype == "OfferCreate":
+            # Same rule as standalone: bounded expiry, then deviation.
+            if "Expiration" not in inner:
+                denials.append(f"{label}: OfferCreate without Expiration")
+            else:
+                now_r = int(time.time()) - C.RIPPLE_EPOCH
+                exp = inner["Expiration"]
+                max_life = int(policy.get("max_offer_lifetime_seconds",
+                                          86400))
+                if isinstance(exp, int) and now_r < exp <= now_r + max_life:
+                    dev = check_deviation(client, inner, policy)
+                    if dev:
+                        denials.append(f"{label}: {dev}")
+                else:
+                    denials.append(
+                        f"{label}: offer Expiration {exp} outside the "
+                        f"allowed window (now, now+{max_life}s) — refusing")
+        elif itype == "Payment":
+            # RequireDestTag — the standalone signer's own fail-closed
+            # ledger check, applied per inner.
+            req = check_require_dest_tag(client,
+                                         inner.get("Destination", ""),
+                                         inner.get("DestinationTag"))
+            if req:
+                denials.append(f"{label}: {req}")
+            # Destination policy — same code path as standalone sends.
+            denials.extend(f"{label}: {d}" for d in
+                           C.check_payment_destination(inner, policy))
+    # Aggregate spend accounting (provisional; the caller reserves).
+    per_inner, total = C.batch_spends(tx)
+    denials.extend(tracker.check_batch(per_inner, total, policy))
+    return denials
+
+
 def check_policy(prop, tx, policy, client, tracker):
     """Return a list of denial reasons (empty = pass). Never signs.
     Every value is derived from the transaction JSON or the hash-bound
@@ -405,24 +542,7 @@ def check_policy(prop, tx, policy, client, tracker):
             f"{policy['network_lock']!r}")
 
     # 2. allowlist from the TX JSON itself
-    if ttype == "OfferCreate":
-        pay_tok = C.norm_token(
-            tx["TakerPays"]["currency"] if isinstance(tx["TakerPays"], dict) else "XRP",
-            tx["TakerPays"].get("issuer") if isinstance(tx["TakerPays"], dict) else None)
-        get_tok = C.norm_token(
-            tx["TakerGets"]["currency"] if isinstance(tx["TakerGets"], dict) else "XRP",
-            tx["TakerGets"].get("issuer") if isinstance(tx["TakerGets"], dict) else None)
-        if pay_tok == get_tok:
-            denials.append("offer pays and gets are the same asset")
-        elif frozenset((pay_tok, get_tok)) not in C.approved_pair_set():
-            denials.append(
-                f"pair {{{pay_tok[0]}.{str(pay_tok[1])[:8] if pay_tok[1] else ''}, "
-                f"{get_tok[0]}.{str(get_tok[1])[:8] if get_tok[1] else ''}}} "
-                f"is not an exactly-approved pair")
-    else:
-        for ccy, iss in C.tx_tokens(tx):
-            if (ccy, iss) not in C.approved_token_set():
-                denials.append(f"token {ccy}.{str(iss)[:12]}… not in approved allowlist")
+    denials.extend(_allowlist_denials(tx))
 
     # 3. fee cap
     fee_drops = int(tx.get("Fee", "0"))
@@ -468,6 +588,21 @@ def check_policy(prop, tx, policy, client, tracker):
         denials.extend(C.check_nft_mint(tx, policy))
         # provisional; the atomic reservation happens at signing time below
         denials.extend(C.check_mint_rate(policy, tracker))
+
+    # 4d. Batch (XLS-56): full per-inner parity via check_batch_policy().
+    # Returns early: the generic steps below (Payment destination, the
+    # standalone aggregate spend check) must not re-check a batch with
+    # standalone semantics — check_batch_policy already ran the per-inner
+    # checks and the aggregate check_batch.
+    if ttype == "Batch":
+        denials.extend(check_batch_policy(tx, policy, tracker, client))
+        spends = {}
+        # Spends are only computed for a wire-valid batch: measuring
+        # spends of a malformed inner could itself fail, and a refusal
+        # must always be a controlled denial, never a crash.
+        if not amount_problems and not C.validate_batch_wire(tx):
+            _per_inner, spends = C.batch_spends(tx)
+        return denials, spends
     if ttype == "NFTokenCreateOffer":
         denials.extend(C.check_nft_offer(tx, policy))
 
@@ -544,6 +679,31 @@ def load_seed(seed_src=("env", "XRPL_SEED")):
     return seed
 
 
+def _snapshot_policy_or_refuse(profile, prop):
+    """Load the profile's policy as ONE snapshot (allowlist spec
+    §5.5.3): the file's bytes are read exactly once, the digest is
+    computed over those bytes, both digest bindings (the proposal's
+    bound digest and the profile's pinned digest) are checked against
+    THAT digest, and the policy parsed from the same bytes is what the
+    caller enforces. The previous shape hashed the file in
+    verify_policy_digest_binding and then re-read it in load_policy —
+    an edit landing between the two reads passed the check and was
+    still enforced."""
+    policy, current = C.load_policy_snapshot(profile["policy_path"])
+    if prop.get("policy_sha256") != current:
+        sys.exit("profile binding failed: policy file changed since "
+                 "this proposal was built "
+                 f"(proposal binds {str(prop.get('policy_sha256'))[:16]}…, "
+                 f"disk has {current[:16]}…) — rebuild the proposal "
+                 "under the current policy")
+    if profile.get("policy_sha256") and profile["policy_sha256"] != current:
+        sys.exit("profile binding failed: profile records policy "
+                 f"digest {str(profile.get('policy_sha256'))[:16]}… "
+                 f"but the file on disk is {current[:16]}… — update "
+                 "the profile after reviewing the policy change")
+    return policy
+
+
 def resolve_signing_context(args, prop):
     """P1-1: bind policy + credential + account + network + state into ONE
     named profile BEFORE any credential is touched.
@@ -571,9 +731,9 @@ def resolve_signing_context(args, prop):
         C.check_profile_protected(profile)
         try:
             C.verify_profile_binding(args.profile, profile, prop)
-            C.verify_policy_digest_binding(profile, prop)
         except C.ProposalError as e:
             sys.exit(f"profile binding failed: {e}")
+        policy = _snapshot_policy_or_refuse(profile, prop)
         # P1-2: vault-only mainnet — no seed material in local files.
         C.block_mainnet_on_legacy_seeds()
         # Autopilot (at-your-own-risk): the operator explicitly enabled
@@ -582,7 +742,6 @@ def resolve_signing_context(args, prop):
         # the vault injection. Policy enforcement is unchanged; the
         # disclosure at enable time states the residual risk plainly.
         if C.autopilot_enabled_for(profile["account"]):
-            policy = C.load_policy(profile["policy_path"])
             return policy, ("autopilot", profile["account"]), \
                 (profile["state"] == "giveaway"), args.profile
         cred = profile["credential"]
@@ -590,7 +749,6 @@ def resolve_signing_context(args, prop):
             sys.exit(f"mainnet: profile {args.profile!r} uses a stored-file "
                      f"credential — vault-only mainnet requires one-time "
                      f"injection (kind 'env')")
-        policy = C.load_policy(profile["policy_path"])
         return policy, ("env", cred["env_var"]), \
             (profile["state"] == "giveaway"), args.profile
 
@@ -603,10 +761,9 @@ def resolve_signing_context(args, prop):
         C.check_profile_protected(profile)
         try:
             C.verify_profile_binding(args.profile, profile, prop)
-            C.verify_policy_digest_binding(profile, prop)
         except C.ProposalError as e:
             sys.exit(f"profile binding failed: {e}")
-        policy = C.load_policy(profile["policy_path"])
+        policy = _snapshot_policy_or_refuse(profile, prop)
         cred = profile["credential"]
         seed_src = ("env", cred["env_var"]) if cred["kind"] == C.CRED_KIND_ENV \
             else ("file", cred["path"])
@@ -616,11 +773,21 @@ def resolve_signing_context(args, prop):
     if bound_profile != "adhoc-testnet":
         sys.exit(f"proposal is bound to profile {bound_profile!r} — sign "
                  f"with --profile {bound_profile}")
-    policy = C.load_policy(args.policy)
+    # Snapshot FIRST (allowlist spec §5.5.3): the digest comes from the
+    # same bytes that were parsed and will be enforced. The previous
+    # shape loaded the policy and hashed the file afterwards — the
+    # worse order.
+    policy, loaded_digest = C.load_policy_snapshot(args.policy)
     giveaway_mode = bool(policy.get("giveaway"))
     default_pp = (C.GIVEAWAY_POLICY_PATH if giveaway_mode else C.POLICY_PATH)
     eff_policy_path = args.policy or str(default_pp)
-    if C._sha256_file(eff_policy_path) != prop.get("policy_sha256"):
+    loaded_path = args.policy or str(C.POLICY_PATH)
+    if os.path.realpath(os.path.expanduser(loaded_path)) \
+            == os.path.realpath(os.path.expanduser(eff_policy_path)):
+        current = loaded_digest
+    else:
+        current = C._sha256_file(eff_policy_path)
+    if current != prop.get("policy_sha256"):
         sys.exit("policy file changed since this proposal was built — "
                  "rebuild the proposal under the current policy")
     return policy, ("env", args.seed_env), giveaway_mode, "adhoc-testnet"
@@ -693,8 +860,11 @@ def cmd_sign(args):
     client = C.make_client(prop["network"])
     # Resolve any ambiguous past reservations before checking limits.
     # Corrupt state fails CLOSED (limits are not silently reset).
+    # The current context's network is DECLARED: Batch holds resolve
+    # only on their own bound network (SOL closeout round 3,
+    # finding 3) — this client serves prop["network"] and no other.
     try:
-        tracker.sweep_pending(client)
+        tracker.sweep_pending(client, client_network=prop["network"])
     except C.SpentTracker.StateError as ex:
         sys.exit(f"spend state error: {ex}")
     denials, spends = check_policy(prop, tx, policy, client, tracker)
@@ -705,7 +875,18 @@ def cmd_sign(args):
           f"({age // 60}m old, {prop['network']})")
     print(f"  account:  {tx['Account']}")
     print("=" * 60)
-    for ln in C.describe_tx(tx, prop.get("action", "?")):
+    try:
+        ceremony_lines = C.describe_tx(tx, prop.get("action", "?"),
+                                       policy=policy)
+    except C.ProposalError as e:
+        # A transaction that cannot be rendered legibly is never signed
+        # (for a Batch: any inner that cannot be rendered stops the
+        # ceremony — spec §4).
+        C.audit(prop.get("action", "?"), prop["proposal_hash"], None,
+                prop["network"], tx["Account"], "policy_denied",
+                f"cannot render for ceremony: {e}", {})
+        sys.exit(f"Cannot render this transaction for review: {e}")
+    for ln in ceremony_lines:
         # Defense in depth: the ceremony screen never prints raw
         # proposal/ledger text — sanitize every line at display time.
         print("  " + C.safe_terminal_text(ln))
@@ -759,7 +940,17 @@ def cmd_sign(args):
     # --- the point of no return: independent human approval was given ---
     # Atomic daily-limit reservation: concurrent signers can't double-spend
     # the daily budget between the check above and the signing below.
-    reserve_denials, rid = tracker.try_reserve(spends, policy)
+    # A Batch reserves through the §4 Batch semantics (per-inner per-tx
+    # limits, the aggregate XRP per-tx cap, aggregate rolling caps) —
+    # NEVER through the standalone try_reserve, which applies per-tx
+    # caps to the aggregate of every asset (SOL round 2, finding 1).
+    if tx.get("TransactionType") == "Batch" \
+            and not C.validate_batch_wire(tx):
+        _per_inner, _total = C.batch_spends(tx)
+        reserve_denials, rid = tracker.try_reserve_batch(
+            _per_inner, _total, policy)
+    else:
+        reserve_denials, rid = tracker.try_reserve(spends, policy)
     if reserve_denials:
         msg = "; ".join(reserve_denials)
         C.audit(prop.get("action", "?"), prop["proposal_hash"], None,
@@ -822,6 +1013,27 @@ def cmd_sign(args):
 
     from xrpl.models.transactions import Transaction
     tx_obj = Transaction.from_xrpl(tx)  # tx stored in PascalCase wire format
+    if tx.get("TransactionType") == "Batch":
+        # Spec §4: the final unsigned signing input must equal the
+        # approved bytes. The SDK conversion re-adds the empty
+        # SigningPubKey placeholder the envelope convention strips (the
+        # same normalization standalone transactions undergo); with that
+        # one field removed, ANY other drift between the converted model
+        # and the hash-bound tx_binary is a hard stop — never sign bytes
+        # the human did not approve.
+        converted = tx_obj.to_xrpl()
+        converted.pop("SigningPubKey", None)
+        converted.pop("TxnSignature", None)
+        if C.tx_binary(converted) != prop["tx_binary"]:
+            tracker.release_reservation(rid)
+            tracker.release_reservation(mrid)
+            C.audit(prop.get("action", "?"), prop["proposal_hash"], None,
+                    prop["network"], tx["Account"], "signing_drift",
+                    "SDK-converted Batch bytes differ from the approved "
+                    "tx_binary — refusing to sign", spends)
+            sys.exit("Batch signing-input drift: the SDK-converted "
+                     "transaction differs from the approved bytes — "
+                     "refusing to sign.")
     try:
         signed = sign_tx(tx_obj, wallet)
         thash = signed.get_hash()
@@ -848,9 +1060,32 @@ def cmd_sign(args):
         submit_ledger = None  # sweep keeps pending until provable
     tracker.bind_reservation(rid, thash, last_ledger, submit_ledger)
     tracker.bind_reservation(mrid, thash, last_ledger, submit_ledger)
+    if tx.get("TransactionType") == "Batch":
+        # Durable Batch marker on the reservation entries themselves:
+        # the hold is Batch-owned and may resolve only through §5
+        # Batch evidence, even if the record file below is lost
+        # (SOL closeout round 2, finding 3). The bound network is
+        # stamped with the marker (round 3, finding 3) so recovery
+        # can rebuild the record and verify on the right network.
+        tracker.mark_batch(rid, thash, prop["network"])
+        # Spec §4: persist the verification inputs BEFORE submission —
+        # bound network, submission ledger range, outer hash, and every
+        # expected inner hash — so the §5 checks can be repeated from
+        # persisted data after any crash.
+        C.save_batch_record({
+            "outer_hash": thash,
+            "proposal_hash": prop["proposal_hash"],
+            "network": prop["network"],
+            "account": tx["Account"],
+            "inner_hashes": C.derive_inner_hashes(tx),
+            "submit_ledger": submit_ledger,
+            "last_ledger": last_ledger,
+            "created_at": int(time.time()),
+        })
     C.audit(prop.get("action", "?"), prop["proposal_hash"], thash,
             prop["network"], tx["Account"], "signed",
-            f"last_ledger={last_ledger} seed_source={seed_src[0]}", spends)
+            f"last_ledger={last_ledger} submit_ledger={submit_ledger} "
+            f"seed_source={seed_src[0]}", spends)
     net = "livenet" if prop["network"] == "mainnet" else "testnet"
     print(f"\nSigned {thash[:16]}… "
           f"(https://{net}.xrpl.org/transactions/{thash}) — submitting…")
@@ -875,6 +1110,82 @@ def cmd_sign(args):
     validated = res.get("validated", False)
     print(f"validated: {validated}")
     print(f"result:    {tres}")
+
+    if tx.get("TransactionType") == "Batch":
+        # Spec §5: the outer result alone is NEVER the outcome. Success
+        # requires the validated outer tesSUCCESS AND a validated
+        # tesSUCCESS record for every expected inner in that ledger with
+        # ParentBatchID == the outer hash.
+        status, det = C.verify_batch_outcome(
+            client, thash, C.derive_inner_hashes(tx),
+            submit_ledger, last_ledger)
+        print(f"batch verification: {status}")
+        # §5 reporting (SOL closeout round 2, finding 4): the verified
+        # offer effects and the sequence effect are part of the result
+        # the operator sees — derived from the validated records, never
+        # from the plan.
+        for line in det.get("offer_effects", []):
+            print(f"  {C.safe_terminal_text(line)}")
+        _se = det.get("sequence_effect") or {}
+        if _se.get("before") is not None:
+            print(f"  sequence effect: account sequence "
+                  f"{_se['before']} → {_se['after']} (outer record)")
+        if status == "success":
+            C.audit(prop.get("action", "?"), prop["proposal_hash"], thash,
+                    prop["network"], tx["Account"], "applied",
+                    "batch verified: outer + all inners tesSUCCESS",
+                    spends)
+            tracker.confirm(thash)
+            path.unlink()  # proposal consumed
+            return
+        if status == "rollback":
+            # No inner committed; the outer fee was still consumed —
+            # retain it fee-only, exactly like a validated failure.
+            # Retain the fee ACTUALLY charged per the validated record
+            # (metadata balance delta), never the specified Fee —
+            # tecINSUFF_FEE can charge less, and the supplied Fee
+            # cannot establish the charged amount (SOL closeout,
+            # 2026-12-04; round 2, finding 2). verify_batch_outcome
+            # returns "rollback" only when the charged fee is known.
+            from xrpl.utils import drops_to_xrp
+            from decimal import Decimal as _D
+            fee_drops = det.get("outer_fee_charged")
+            if fee_drops is None:
+                status = "unresolved"  # defensive: never settle blind
+            else:
+                fee_xrp = _D(drops_to_xrp(str(fee_drops)))
+                # §5 rollback reporting (SOL closeout round 3,
+                # finding 4): the VERIFIED charge prints alongside
+                # the sequence effect above — the amount the ledger
+                # proves was charged, from the outer record's
+                # metadata, never the specified Fee.
+                print(f"  fee charged: {fee_drops} drops "
+                      f"({fee_xrp} XRP) — verified charge from the "
+                      f"outer record's metadata")
+                fee_spends = {"XRP": str(fee_xrp)} if fee_xrp > 0 else {}
+                label = det.get("outer_result") or "batch_rollback"
+                # The note MUST carry the fee-retained: marker — the
+                # audit-log rebuild keys on it to reconstruct exactly
+                # the fee the live path kept (SOL round 2, finding 3).
+                C.audit(prop.get("action", "?"), prop["proposal_hash"],
+                        thash, prop["network"], tx["Account"],
+                        f"failed:{label}",
+                        f"fee-retained: batch rolled back (outer "
+                        f"{label}); attempted spends {spends} released, "
+                        f"consumed fee {fee_xrp} XRP kept", fee_spends)
+                tracker.release_tx(thash, fee_drops=fee_drops)
+                sys.exit("Batch rolled back: no inner transaction "
+                         "committed (atomic — nothing else moved).")
+        # not_included / unresolved: the outcome is not proven. Hold the
+        # reservation and keep the proposal; sweep_pending reconciles
+        # from the persisted batch record on the next run.
+        C.audit(prop.get("action", "?"), prop["proposal_hash"], thash,
+                prop["network"], tx["Account"], f"batch_{status}",
+                "batch outcome not proven at submit time — reservation "
+                "HELD pending reconciliation", spends)
+        sys.exit(f"Batch outcome {status}: not proven yet — spending "
+                 f"reservation HELD until reconciliation (see the "
+                 f"persisted batch record).")
 
     ok = validated and tres == "tesSUCCESS"
     if ok:
@@ -976,7 +1287,7 @@ def _reconstruct_entries_from_audit_log(now):
 
     The audit log records every signing's spends (action "signed", later
     updated to "applied" / "failed:…" / "submit_error" for the same
-    tx_hash). The latest action per tx_hash wins:
+    tx_hash). The latest action per tx_hash decides the OUTCOME:
       - "applied"            -> confirmed (ages out of the rolling window)
       - "signed"/"submit_error" -> pending (sweep_pending() resolves it
         against the ledger; pending entries never age out, so limits
@@ -986,7 +1297,20 @@ def _reconstruct_entries_from_audit_log(now):
         spends ARE that fee (recorded fee-only). Pre-v0.14.1 failed
         entries (no fee-retained marker, full trade amounts) are skipped:
         their fee cannot be determined, and counting the released trade
-        amounts would over-count.
+        amounts would over-count. Batch rollback entries written before
+        the marker fix (note begins "batch rolled back", spends already
+        fee-only) are recognized as fee-retained too — backward
+        compatibility with the Phase 1 candidate's audit entries.
+
+    The VERIFICATION INPUTS are merged across ALL audit events for the
+    hash, not read from the latest entry alone (SOL closeout round 2,
+    finding 3): a submission-error entry written after the "signed"
+    entry must not displace the LastLedgerSequence / submission ledger
+    the signed entry carried, and a Batch's durable marker (its audit
+    action / batch_* results) survives reconstruction so the rebuilt
+    hold stays Batch-owned. The bound NETWORK is merged the same way
+    and stamped on rebuilt Batch entries (round 3, finding 3) —
+    recovery verifies each Batch on its own network or not at all.
 
     Returns (entries, n_tx) or (None, reason) when the audit log cannot
     be read — in which case signing must stay blocked.
@@ -997,6 +1321,7 @@ def _reconstruct_entries_from_audit_log(now):
     except OSError as ex:
         return None, f"audit log unreadable ({ex})"
     latest = {}
+    inputs = {}
     for ln in lines:
         ln = ln.strip()
         if not ln:
@@ -1015,6 +1340,24 @@ def _reconstruct_entries_from_audit_log(now):
         prev = latest.get(th)
         if prev is None or ts >= prev[0]:
             latest[th] = (ts, a)
+        # Merge verification inputs from EVERY event for this hash.
+        inp = inputs.setdefault(th, {})
+        note = str(a.get("note", ""))
+        m = re.search(r"last_ledger=(\d+)", note)
+        if m:
+            inp["last_ledger"] = int(m.group(1))
+        m = re.search(r"submit_ledger=(\d+)", note)
+        if m:
+            inp["submit_ledger"] = int(m.group(1))
+        if isinstance(a.get("network"), str) and a.get("network"):
+            # Every event for a hash carries the network it was
+            # signed on — the Batch's bound network (round 3,
+            # finding 3), preserved so a rebuilt hold can be
+            # verified on that network and no other.
+            inp["network"] = a["network"]
+        if a.get("action") == "batch" \
+                or str(a.get("result", "")).startswith("batch_"):
+            inp["batch"] = th
     if not latest:
         return None, "audit log has no spend records to rebuild from"
     entries = []
@@ -1026,8 +1369,12 @@ def _reconstruct_entries_from_audit_log(now):
             # unknowable, and the trade amounts were released by the live
             # path — counting them would over-count. Skip; current
             # entries are fee-only (see the marker) and are treated as
-            # confirmed below, matching the live path.
-            if not str(a.get("note", "")).startswith("fee-retained:"):
+            # confirmed below, matching the live path. Legacy Batch
+            # rollback entries (pre-marker-fix) are fee-only too and
+            # are recognized by their note shape.
+            note = str(a.get("note", ""))
+            if not (note.startswith("fee-retained:")
+                    or note.startswith("batch rolled back")):
                 continue
             result = "applied"  # fee-only spends -> confirmed, like live
         if result == "applied" and now - ts >= C.ROLLING_WINDOW:
@@ -1044,9 +1391,15 @@ def _reconstruct_entries_from_audit_log(now):
                  "amount": str(amt), "status": status, "tx_hash": th,
                  "reconstructed": True}
             if status == "pending":
-                m = re.search(r"last_ledger=(\d+)", str(a.get("note", "")))
-                if m:
-                    e["last_ledger"] = int(m.group(1))
+                inp = inputs.get(th, {})
+                if "last_ledger" in inp:
+                    e["last_ledger"] = inp["last_ledger"]
+                if "submit_ledger" in inp:
+                    e["submit_ledger"] = inp["submit_ledger"]
+                if "batch" in inp:
+                    e["batch"] = inp["batch"]
+                    if "network" in inp:
+                        e["batch_network"] = inp["network"]
             entries.append(e)
     return entries, len(latest)
 

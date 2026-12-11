@@ -56,6 +56,7 @@ import hashlib
 import json
 import os
 import re
+import secrets
 import sys
 import time
 import unicodedata
@@ -146,27 +147,34 @@ def is_read_only():
         return True
     try:
         cfg = json.loads(CONFIG_PATH.read_text())
-    except (json.JSONDecodeError, OSError):
+    except (json.JSONDecodeError, OSError, UnicodeDecodeError):
+        return True
+    if not isinstance(cfg, dict):
+        # A non-object config (array, string, number) is not a
+        # grandfathered install — fail closed (release fix round 2,
+        # SOL F2: the writer already refuses these; the reader the
+        # signer and the allowlist approval consult must too).
         return True
     if "read_only" not in cfg:
         return False  # grandfathered install: keep prior behavior
-    return bool(cfg["read_only"])
+    value = cfg["read_only"]
+    if not isinstance(value, bool):
+        # Present but not a Boolean (0, "yes", null, ...) — never
+        # coerce; fail closed.
+        return True
+    return value
 
 
 def set_read_only(value):
-    """Atomically flip the read_only flag, preserving every other key."""
-    cfg = {}
-    if CONFIG_PATH.exists():
-        try:
-            cfg = json.loads(CONFIG_PATH.read_text())
-        except (json.JSONDecodeError, OSError):
-            cfg = {}
-    cfg["read_only"] = bool(value)
-    XRPL_DIR.mkdir(parents=True, exist_ok=True)
-    tmp = CONFIG_PATH.with_name(CONFIG_PATH.name + ".tmp")
-    tmp.write_text(json.dumps(cfg, indent=2) + "\n")
-    os.chmod(tmp, 0o600)
-    os.replace(tmp, CONFIG_PATH)
+    """Atomically flip the read_only flag, preserving every other key.
+
+    The transition runs under the policy lock (allowlist spec §5.4):
+    an allowlist approve's commit-time read-only recheck is a guarantee
+    only if the flip cannot land inside its critical section. Both
+    directions (`live` -> False, `read-only` -> True) take the lock."""
+    def _apply(cfg):
+        cfg["read_only"] = bool(value)
+    update_config_under_lock(_apply)
 
 
 def default_read_only_for_new_config(cfg):
@@ -178,6 +186,85 @@ def default_read_only_for_new_config(cfg):
     if "read_only" not in cfg and not CONFIG_PATH.exists():
         cfg["read_only"] = True
     return cfg
+
+
+# ---------- the policy lock + config writer discipline (allowlist §5.4) ----------
+# ONE lock — ~/.xrpl/policy.lock — serializes every policy.json write,
+# the whole allowlist pending-change lifecycle, the read-only mode
+# transition, and every built-in writer of config.json. Paths are
+# derived from XRPL_DIR at call time (never frozen at import), so the
+# sandboxed-state test discipline — point XRPL_DIR at a temp dir —
+# keeps working exactly as it does for the other state paths.
+
+def policy_lock_path():
+    return XRPL_DIR / "policy.lock"
+
+
+def allowlist_pending_dir():
+    return XRPL_DIR / "allowlist-pending"
+
+
+@contextlib.contextmanager
+def policy_lock():
+    """Exclusive flock on ~/.xrpl/policy.lock (SpentTracker pattern)."""
+    lock_path = policy_lock_path()
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    new_lock = not lock_path.exists()
+    with open(lock_path, "w") as lf:
+        if new_lock:
+            os.chmod(lock_path, 0o600)
+        fcntl.flock(lf, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lf, fcntl.LOCK_UN)
+
+
+def update_config_under_lock(apply):
+    """The ONE pattern for built-in config.json writers (allowlist §5.4).
+
+    Callers collect every input FIRST — prompts, confirmations, and
+    ceremonies complete OUTSIDE the lock, so it is never held across
+    human think-time — then this helper takes the policy lock, RE-READS
+    config.json fresh, hands the fresh dict to `apply` (which mutates
+    only the writer's own keys and returns a result), and writes the
+    object back atomically (tmp + chmod 0600 + os.replace). A writer
+    landing after a read-only transition therefore preserves the new
+    mode instead of restoring the value from its stale snapshot.
+    Returns apply()'s result. `apply` may sys.exit on a failed
+    re-check; the lock is released as the exception propagates."""
+    with policy_lock():
+        cfg = {}
+        if CONFIG_PATH.exists():
+            try:
+                cfg = json.loads(CONFIG_PATH.read_text())
+            except (json.JSONDecodeError, OSError) as e:
+                # Fail CLOSED (fix round 1, F2): an existing config
+                # that cannot be read or parsed must never be treated
+                # as {} — a writer starting from {} can produce a file
+                # with no "read_only" key, which is_read_only() reads
+                # as a grandfathered LIVE install, silently flipping a
+                # read-only install live. Refuse the write; the file
+                # is left byte-for-byte untouched. Deliberate manual
+                # removal (a missing file) is the only fresh start.
+                sys.exit(
+                    f"refusing to write config: {CONFIG_PATH} exists "
+                    f"but cannot be read or parsed ({e}); no change "
+                    f"was made — repair it by hand or remove it "
+                    f"deliberately to start fresh")
+            if not isinstance(cfg, dict):
+                sys.exit(
+                    f"refusing to write config: {CONFIG_PATH} does "
+                    f"not contain a JSON object; no change was made — "
+                    f"repair it by hand or remove it deliberately to "
+                    f"start fresh")
+        result = apply(cfg)
+        XRPL_DIR.mkdir(parents=True, exist_ok=True)
+        tmp = CONFIG_PATH.with_name(CONFIG_PATH.name + ".tmp")
+        tmp.write_text(json.dumps(cfg, indent=2) + "\n")
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, CONFIG_PATH)
+        return result
 
 __version__ = "0.7.0"
 POLICY_VERSION = 4
@@ -433,7 +520,8 @@ def verify_envelope_invariants(prop: dict, tx: dict):
                 "NFTokenMint": ("nft-mint",),
                 "NFTokenCreateOffer": ("nft-list", "nft-send", "nft-bid",
                                        "giveaway-gift"),
-                "NFTokenAcceptOffer": ("nft-buy",)}
+                "NFTokenAcceptOffer": ("nft-buy",),
+                "Batch": ("batch",)}
     if action not in expected.get(ttype, ()):
         raise ProposalError(
             f"envelope action {action!r} does not match transaction type "
@@ -942,6 +1030,10 @@ def safe_terminal_text(s, max_len=120) -> str:
     on screen as evidence. Legit Unicode (emoji, CJK, accents) passes
     through untouched. Every untrusted field shown during review passes
     through this function.
+
+    max_len=None disables truncation (escaping still applies in full) —
+    used by the allowlist profile-consequence lines, whose content must
+    never be cut (allowlist spec §4.2).
     """
     if s is None:
         return ""
@@ -952,18 +1044,19 @@ def safe_terminal_text(s, max_len=120) -> str:
         else:
             out.append(ch)
     t = "".join(out)
-    if len(t) > max_len:
+    if max_len is not None and len(t) > max_len:
         t = t[:max_len - 1] + "…"
     return t
 
 
 # ---------- derived summaries (never trust stored text) ----------
 
-def fmt_amount(a) -> str:
+def fmt_amount(a, full=False) -> str:
     if isinstance(a, str):
         return f"{amount_value(a)} XRP"
+    iss = a['issuer'] if full else f"{a['issuer'][:8]}…"
     return (f"{a['value']} "
-            f"{display_currency(a['currency'])}.{a['issuer'][:8]}…")
+            f"{display_currency(a['currency'])}.{iss}")
 
 
 def short_addr(a: str) -> str:
@@ -979,35 +1072,51 @@ def is_valid_classic_address(addr: str) -> bool:
         return isinstance(addr, str) and addr.startswith("r")
 
 
-def describe_tx(tx: dict, action_hint: str = "?") -> list:
+def describe_tx(tx: dict, action_hint: str = "?", full_ids=False,
+                policy=None) -> list:
     """Human-readable ceremony lines DERIVED from the transaction JSON.
-    This is what the signer shows — never a stored summary."""
+    This is what the signer shows — never a stored summary.
+
+    full_ids=True renders FULL destination and issuer addresses (no
+    truncation). Batch inners always render with full identities: one
+    hash approves the whole batch, so the approval views must show
+    every inner's complete destination/issuer (spec §3; SOL closeout
+    round 2, finding 4). Standalone rendering is unchanged.
+
+    policy=<snapshot> judges the NEW DESTINATION warning from that
+    policy object (the signer's enforcement snapshot, allowlist spec
+    §5.5.3); policy=None keeps the legacy behavior of loading the
+    current default policy."""
     ttype = tx.get("TransactionType")
     lines = [f"type:     {ttype} (proposed as: {action_hint})"]
     if ttype == "OfferCreate":
         pays, gets = tx["TakerPays"], tx["TakerGets"]
         pv, gv = amount_value(pays), amount_value(gets)
         lines += [
-            f"give:     {fmt_amount(gets)}",
-            f"receive:  {fmt_amount(pays)}",
+            f"give:     {fmt_amount(gets, full_ids)}",
+            f"receive:  {fmt_amount(pays, full_ids)}",
         ]
         if pv > 0:
             # rate quoted both ways; orientation is the proposer's claim only
-            lines.append(f"rate:     {fmt_amount(pays)} = "
-                         f"{fmt_amount(gets)}")
+            lines.append(f"rate:     {fmt_amount(pays, full_ids)} = "
+                         f"{fmt_amount(gets, full_ids)}")
     elif ttype == "TrustSet":
         la = tx["LimitAmount"]
         lines += [f"token:    {safe_terminal_text(display_currency(la['currency']))}."
-                  f"{short_addr(la['issuer'])}",
+                  f"{la['issuer'] if full_ids else short_addr(la['issuer'])}",
                   f"limit:    {la['value']}"]
     elif ttype == "OfferCancel":
         lines += [f"offer seq: {tx.get('OfferSequence')}"]
     elif ttype == "Payment":
-        lines += [f"amount:   {fmt_amount(tx['Amount'])}",
-                  f"to:       {short_addr(tx['Destination'])}"]
+        lines += [f"amount:   {fmt_amount(tx['Amount'], full_ids)}",
+                  f"to:       {tx['Destination'] if full_ids else short_addr(tx['Destination'])}"]
         tag = tx.get("DestinationTag")
         lines += [f"dest tag: {tag if tag is not None else 'NONE'}"]
-        age = destination_allowlist_age(tx["Destination"], tag)
+        if policy is not None:
+            age = destination_allowlist_age_in(policy, tx["Destination"],
+                                                tag)
+        else:
+            age = destination_allowlist_age(tx["Destination"], tag)
         if age is not None and age < ALLOWLIST_NEW_DESTINATION_SECONDS:
             lines += ["⚠️  NEW DESTINATION — added to the allowlist "
                       f"{format_allowlist_age(age)}. If you did not add it "
@@ -1059,6 +1168,38 @@ def describe_tx(tx: dict, action_hint: str = "?") -> list:
         lines += [f"offer:    {tx.get('NFTokenSellOffer')} (sell-offer index)",
                   "note:     price / token / seller are re-verified from the",
                   "          ledger at signing — the index alone decides"]
+    elif ttype == "Batch":
+        # Render every inner FROM the bound transaction itself (spec §3/§4):
+        # the human approves exactly what is rendered here. An inner that
+        # cannot be rendered legibly is a hard stop (ProposalError) — the
+        # signer signs nothing it cannot show.
+        lines.append("mode:     tfAllOrNothing (v1)")
+        raws = tx.get("RawTransactions")
+        if not isinstance(raws, list) or not raws:
+            raise ProposalError("Batch has no renderable RawTransactions — "
+                                "refusing")
+        for i, entry in enumerate(raws):
+            if not isinstance(entry, dict) or set(entry) != {"RawTransaction"} \
+                    or not isinstance(entry.get("RawTransaction"), dict):
+                raise ProposalError(
+                    f"Batch inner #{i + 1} has a malformed RawTransaction "
+                    f"wrapper — cannot render, refusing")
+            inner = entry["RawTransaction"]
+            itype = inner.get("TransactionType")
+            if itype not in BATCH_INNER_TYPES:
+                raise ProposalError(
+                    f"Batch inner #{i + 1} type {itype!r} cannot be "
+                    f"rendered — refusing")
+            missing = [f for f in REQUIRED_FIELDS.get(itype, ())
+                       if f not in inner]
+            if missing:
+                raise ProposalError(
+                    f"Batch inner #{i + 1} ({itype}) is missing "
+                    f"{missing} — cannot render, refusing")
+            lines.append(f"--- inner {i + 1} of {len(raws)} ---")
+            for ln in describe_tx(inner, itype, full_ids=True,
+                                  policy=policy):
+                lines.append("  " + ln)
     else:
         lines += [f"(no describer for {ttype} — should have been rejected)"]
         lines += [f"(no describer for {ttype} — should have been rejected)"]
@@ -1085,6 +1226,7 @@ REQUIRED_FIELDS = {
     "NFTokenMint": {"NFTokenTaxon", "URI"},
     "NFTokenCreateOffer": {"NFTokenID", "Amount"},
     "NFTokenAcceptOffer": {"NFTokenSellOffer"},
+    "Batch": {"Flags", "RawTransactions"},
 }
 ALLOWED_FIELDS = {
     "OfferCreate": COMMON_FIELDS | {"TakerPays", "TakerGets", "Expiration"},
@@ -1107,10 +1249,33 @@ ALLOWED_FIELDS = {
     # (accepting someone's bid = selling into it) and NFTokenBrokerFee
     # (brokered mode) are unrepresentable here.
     "NFTokenAcceptOffer": COMMON_FIELDS | {"NFTokenSellOffer"},
+    # Batch (XLS-56): the outer carries only the mode flag and the
+    # RawTransactions array. BatchSigners / Signers / FeePayer /
+    # TicketSequence / AccountTxnID are deliberately NOT in the schema —
+    # multisign, delegation, and sponsorship are unrepresentable in v1.
+    "Batch": COMMON_FIELDS | {"Flags", "RawTransactions"},
 }
 DEFAULT_ALLOWED_TX_TYPES = ["OfferCreate", "OfferCancel", "TrustSet",
                             "Payment", "NFTokenMint", "NFTokenCreateOffer",
                             "NFTokenAcceptOffer"]
+# Transaction types a policy may EVER name in allowed_tx_types. "Batch"
+# is supported but deliberately NOT in DEFAULT_ALLOWED_TX_TYPES: an
+# operator opts in by listing it explicitly in a reviewed policy edit —
+# it must never arrive silently through a default merge.
+SUPPORTED_TX_TYPES = DEFAULT_ALLOWED_TX_TYPES + ["Batch"]
+
+# ---------- Batch (XLS-56) constants — pinned in Phase 0 ----------
+BATCH_MODE_ALL_OR_NOTHING = 65536        # tfAllOrNothing (0x00010000)
+BATCH_MODE_ONLY_ONE = 131072             # tfOnlyOne      (0x00020000)
+BATCH_MODE_UNTIL_FAILURE = 262144        # tfUntilFailure (0x00040000)
+BATCH_MODE_INDEPENDENT = 524288          # tfIndependent  (0x00080000)
+BATCH_MODE_FLAGS = (BATCH_MODE_ALL_OR_NOTHING, BATCH_MODE_ONLY_ONE,
+                    BATCH_MODE_UNTIL_FAILURE, BATCH_MODE_INDEPENDENT)
+TF_INNER_BATCH_TXN = 1073741824          # 0x40000000
+BATCH_MIN_INNERS = 2                     # spec §9 / XLS-56 minimum
+BATCH_MAX_INNERS = 4                     # spec §9 policy cap (protocol max 8)
+BATCH_INNER_TYPES = ("OfferCreate", "OfferCancel", "Payment")
+BATCH_RECORDS_DIR = XRPL_DIR / "hidden_files"
 
 # NFTokenMint flag bits (xrpl-py NFTokenMintFlag).
 NFT_MINT_FLAG_NAMES = {1: "burnable", 2: "only-xrp", 4: "trustline",
@@ -1122,19 +1287,24 @@ NFT_MAX_TRANSFER_FEE = 50000
 NFT_SELL_FLAG = 1
 
 
-def validate_tx_shape(tx: dict, allowed_types) -> list:
+def validate_tx_shape(tx: dict, allowed_types, allowed_override=None) -> list:
     """Strict schema check. Returns a list of problems (empty = valid).
 
     Unknown transaction types are rejected outright, and every field must
     be in the per-type schema — a Payment cannot smuggle Paths, SendMax,
     DeliverMin, memos, or a tfPartialPayment flag.
+
+    `allowed_override` replaces the per-type allowed-field set (used for
+    Batch inners, whose schema differs from the standalone schema by the
+    documented inner adaptation: +Flags, -LastLedgerSequence).
     """
     problems = []
     ttype = tx.get("TransactionType")
     if ttype not in allowed_types:
         return [f"TransactionType {ttype!r} is not in the allowlist "
                 f"{sorted(allowed_types)} — refusing"]
-    allowed = ALLOWED_FIELDS.get(ttype, COMMON_FIELDS)
+    allowed = allowed_override if allowed_override is not None \
+        else ALLOWED_FIELDS.get(ttype, COMMON_FIELDS)
     for k in tx:
         if k not in allowed:
             problems.append(f"field {k!r} is not allowed for {ttype} — refusing")
@@ -2537,7 +2707,81 @@ def load_last_draw():
     return raw if isinstance(raw, dict) else None
 
 
-def add_destination_allowlist_entry(address, destination_tag):
+class AllowlistError(Exception):
+    """A policy-file problem on the raw write path. The message carries
+    load_policy's user-facing text; callers decide how to surface it
+    (the internal writers return it as a problem string; the ceremony
+    prints it and exits 1)."""
+
+
+def validate_allowlist_label(label):
+    """The label rules (allowlist spec §5.1/§5.3): a string of 1-40
+    characters with no Unicode control (Cc) or format (Cf) characters.
+    Returns a problem string, or None when the label is acceptable."""
+    if not isinstance(label, str):
+        return "label must be a string"
+    if not 1 <= len(label) <= 40:
+        return "label must be 1-40 characters"
+    for ch in label:
+        if unicodedata.category(ch) in ("Cc", "Cf"):
+            return "label must not contain control or format characters"
+    return None
+
+
+def _load_policy_raw_for_write(path=None):
+    """Read the policy file as the RAW parsed object (never merged with
+    DEFAULT_POLICY) plus the SHA-256 of its exact bytes.
+
+    The write path mutates and rewrites THIS object, so keys the file
+    does not carry are never materialized into it (allowlist spec §5.4:
+    merging first would silently rewrite the whole file on every edit).
+    Raises AllowlistError with load_policy's message texts."""
+    p = Path(path) if path else POLICY_PATH
+    if not p.exists():
+        raise AllowlistError(
+            f"No policy file. Run `xrpl-sign init-policy` first ({p}).")
+    raw_bytes = p.read_bytes()
+    try:
+        pol = json.loads(raw_bytes.decode("utf-8"))
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        raise AllowlistError(f"Policy file is not valid JSON: {p}")
+    if not isinstance(pol, dict):
+        raise AllowlistError(f"Policy file is not valid JSON: {p}")
+    if pol.get("policy_version") != POLICY_VERSION:
+        raise AllowlistError(
+            f"Policy is v{pol.get('policy_version')}, signer requires "
+            f"v{POLICY_VERSION} — run `xrpl-sign migrate-policy`.")
+    try:
+        validate_policy(pol)
+    except PolicyError as ex:
+        raise AllowlistError(f"policy schema violation: {ex}")
+    return pol, hashlib.sha256(raw_bytes).hexdigest()
+
+
+def _write_policy_raw(pol, path=None):
+    """Validate, then atomically write the raw policy object (tmp +
+    chmod 0600 + os.replace; canonical serialization). Returns the
+    SHA-256 hex digest of the bytes written."""
+    p = Path(path) if path else POLICY_PATH
+    try:
+        validate_policy(pol)
+    except PolicyError as ex:
+        raise AllowlistError(f"policy schema violation: {ex}")
+    data = (json.dumps(pol, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    tmp = p.with_name(p.name + ".tmp")
+    tmp.write_bytes(data)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, p)
+    return hashlib.sha256(data).hexdigest()
+
+
+def _allowlist_pair_matches(entry, address, destination_tag):
+    return (isinstance(entry, dict)
+            and entry.get("address") == address
+            and entry.get("destination_tag") == destination_tag)
+
+
+def add_destination_allowlist_entry(address, destination_tag, label=None):
     """Add an exact (address, destination_tag) pair to ~/.xrpl/policy.json's
     destination_allowlist. Owner-only 0600, atomic. No duplicates.
     New entries are timestamped (added_at) and the addition is written to
@@ -2545,49 +2789,62 @@ def add_destination_allowlist_entry(address, destination_tag):
     a trail.
     Returns a problem string, or None on success. Never exits: the caller
     (the opt-in flow) turns problems into text so onboarding can't be
-    derailed."""
+    derailed.
+
+    Allowlist spec §5.4: the whole read-check-write runs under the
+    policy lock and mutates the RAW parsed policy object — never the
+    load_policy-merged object — and the mutated object is validated
+    before it is written. The audit append happens after the lock is
+    released."""
+    added = False
     try:
-        policy = load_policy()
-    except SystemExit as e:
-        return str(e)  # e.g. "No policy file. Run `xrpl-sign init-policy`…"
-    for existing in policy.get("destination_allowlist", []):
-        if (existing.get("address") == address
-                and existing.get("destination_tag") == destination_tag):
-            return None  # already there
-    entry = {"address": address,
-             "destination_tag": destination_tag,
-             "added_at": int(time.time())}
-    policy.setdefault("destination_allowlist", []).append(entry)
-    tmp = POLICY_PATH.with_name(POLICY_PATH.name + ".tmp")
-    tmp.write_text(json.dumps(policy, indent=2, sort_keys=True) + "\n")
-    os.chmod(tmp, 0o600)
-    os.replace(tmp, POLICY_PATH)
-    audit("allowlist_add", None, None, "local", "-", "added",
-          note=f"address={address} destination_tag={destination_tag}")
+        with policy_lock():
+            policy, _digest = _load_policy_raw_for_write()
+            for existing in policy.get("destination_allowlist", []):
+                if _allowlist_pair_matches(existing, address,
+                                           destination_tag):
+                    return None  # already there
+            entry = {"address": address,
+                     "destination_tag": destination_tag,
+                     "added_at": int(time.time())}
+            if label is not None:
+                entry["label"] = label
+            policy.setdefault("destination_allowlist", []).append(entry)
+            _write_policy_raw(policy)
+            added = True
+    except (AllowlistError, OSError) as e:
+        return str(e)
+    if added:
+        audit("allowlist_add", None, None, "local", "-", "added",
+              note=f"address={address} destination_tag={destination_tag}")
     return None
 
 
 def remove_destination_allowlist_entry(address, destination_tag):
     """Remove an exact (address, destination_tag) pair from the destination
     allowlist. The removal is written to the audit log. Returns a problem
-    string, or None on success (including "not present" — idempotent)."""
+    string, or None on success (including "not present" — idempotent).
+
+    Allowlist spec §5.4: policy lock + raw-object mutation + pre-write
+    validation, same as the add path."""
+    removed = False
     try:
-        policy = load_policy()
-    except SystemExit as e:
+        with policy_lock():
+            policy, _digest = _load_policy_raw_for_write()
+            entries = policy.get("destination_allowlist", [])
+            kept = [e for e in entries
+                    if not _allowlist_pair_matches(e, address,
+                                                   destination_tag)]
+            if len(kept) == len(entries):
+                return None  # not present — nothing to do
+            policy["destination_allowlist"] = kept
+            _write_policy_raw(policy)
+            removed = True
+    except (AllowlistError, OSError) as e:
         return str(e)
-    entries = policy.get("destination_allowlist", [])
-    kept = [e for e in entries
-            if not (e.get("address") == address
-                    and e.get("destination_tag") == destination_tag)]
-    if len(kept) == len(entries):
-        return None  # not present — nothing to do
-    policy["destination_allowlist"] = kept
-    tmp = POLICY_PATH.with_name(POLICY_PATH.name + ".tmp")
-    tmp.write_text(json.dumps(policy, indent=2, sort_keys=True) + "\n")
-    os.chmod(tmp, 0o600)
-    os.replace(tmp, POLICY_PATH)
-    audit("allowlist_remove", None, None, "local", "-", "removed",
-          note=f"address={address} destination_tag={destination_tag}")
+    if removed:
+        audit("allowlist_remove", None, None, "local", "-", "removed",
+              note=f"address={address} destination_tag={destination_tag}")
     return None
 
 
@@ -2595,6 +2852,31 @@ def remove_destination_allowlist_entry(address, destination_tag):
 # in the signing ceremony — a prompt-injected allowlist add followed by a
 # quick-tapped proposal is the attack this is built to catch.
 ALLOWLIST_NEW_DESTINATION_SECONDS = 24 * 3600
+
+
+def destination_allowlist_age_in(policy, address, destination_tag):
+    """Age in seconds of a destination-allowlist entry IN THE GIVEN
+    policy object, or None (allowlist spec §5.5.3 — the pure snapshot
+    variant: the signing path judges the NEW DESTINATION warning from
+    the exact snapshot it enforces).
+
+    None means: not on the allowlist at all, or the entry predates
+    timestamping (no added_at — grandfathered as long-standing, NOT
+    flagged new). Never raises."""
+    try:
+        for e in (policy or {}).get("destination_allowlist", []):
+            if (e.get("address") == address
+                    and e.get("destination_tag") == destination_tag):
+                added = e.get("added_at")
+                if added is None:
+                    return None  # grandfathered: no timestamp recorded
+                try:
+                    return max(0, int(time.time()) - int(added))
+                except (TypeError, ValueError):
+                    return None
+        return None
+    except Exception:  # noqa: BLE001 — ceremony display must not crash
+        return None
 
 
 def destination_allowlist_age(address, destination_tag):
@@ -2609,17 +2891,7 @@ def destination_allowlist_age(address, destination_tag):
         return None
     except Exception:  # noqa: BLE001 — ceremony display must not crash
         return None
-    for e in policy.get("destination_allowlist", []):
-        if (e.get("address") == address
-                and e.get("destination_tag") == destination_tag):
-            added = e.get("added_at")
-            if added is None:
-                return None  # grandfathered: no timestamp recorded
-            try:
-                return max(0, int(time.time()) - int(added))
-            except (TypeError, ValueError):
-                return None
-    return None
+    return destination_allowlist_age_in(policy, address, destination_tag)
 
 
 def format_allowlist_age(age_seconds):
@@ -2629,6 +2901,673 @@ def format_allowlist_age(age_seconds):
     if age_seconds < 3600:
         return f"{age_seconds // 60}m ago"
     return f"{age_seconds // 3600}h ago"
+
+
+def format_allowlist_age_long(age_seconds):
+    """Long-form age for `allowlist list` (allowlist spec §3.2): like
+    format_allowlist_age, plus a days form past 48 hours."""
+    if age_seconds < 90:
+        return "just now"
+    if age_seconds < 3600:
+        return f"{age_seconds // 60}m ago"
+    if age_seconds < 2 * 86400:
+        return f"{age_seconds // 3600}h ago"
+    return f"{age_seconds // 86400}d ago"
+
+
+# ---------- the allowlist change ceremony (allowlist spec v0.5) ----------
+# `xrpl-trade allowlist add/remove` never writes policy.json. They
+# validate, render the exact diff, and record ONE pending change under
+# ~/.xrpl/allowlist-pending/<change-hash>.json. `allowlist approve
+# --hash <full hash>` applies it in ONE critical section under the
+# policy lock. There is NO bypass: no flag, environment variable, or
+# config key records or applies a change without the two steps.
+# The engine functions below return (exit_code, [lines]) and print
+# nothing; xrpl-trade's cmd_allowlist prints the lines and exits with
+# the code.
+
+ALLOWLIST_PENDING_TTL_SECONDS = 3600
+ALLOWLIST_RECORD_VERSION = 1
+_PENDING_RECORD_KEYS = {"record_version", "proposal_id", "op", "address",
+                        "destination_tag", "label", "base_policy_digest",
+                        "created_at", "expires_at"}
+
+
+def _strict_classic_address_problem(address):
+    """Strict classic-address validation for the allowlist surface ONLY
+    (spec §5.1.2). Unlike is_valid_classic_address's lenient fallback,
+    this REFUSES when checksum validation is unavailable — the lenient
+    startswith('r') fallback would let a typo'd address be recorded,
+    and the signer would then deny every payment to it, indistinguish-
+    able from an attack. Returns a problem string, or None."""
+    if looks_like_secret(address):
+        return SEED_WARNING
+    try:
+        from xrpl.core.addresscodec import (
+            is_valid_classic_address as _codec_check)
+    except ImportError:
+        return ("address checksum validation unavailable — xrpl-py is "
+                "not importable; refusing")
+    if (isinstance(address, str) and address.startswith("X")
+            and len(address) > 25):
+        return ("X-addresses are not accepted here — this tool takes "
+                "the classic address (starts with 'r'); convert it first")
+    if not _codec_check(address):
+        return (f"{address!r} is not a valid classic address "
+                f"(checksum validation failed)")
+    return None
+
+
+def _parse_cli_tag(raw):
+    """Parse the --destination-tag string. Returns (tag, problem).
+    argparse deliberately takes the raw string so a non-integer or
+    out-of-range tag refuses with exit 1 (spec §7), not argparse's 2."""
+    if raw is None:
+        return None, None
+    if not re.fullmatch(r"[0-9]+", raw or ""):
+        return None, (f"destination tag {raw!r} is not a valid "
+                      f"destination tag — use an integer from 0 to "
+                      f"4294967295, or omit --destination-tag")
+    tag = int(raw)
+    if tag > 2**32 - 1:
+        return None, (f"destination tag {raw} is out of range — use an "
+                      f"integer from 0 to 4294967295")
+    return tag, None
+
+
+def _allowlist_change_hash(record):
+    """SHA-256 of the record's canonical JSON (spec §4.1): binds the
+    operation, the exact pair, the label, the base policy digest, the
+    creation time, and the unique proposal id."""
+    blob = json.dumps(record, sort_keys=True, separators=(",", ":"),
+                      ensure_ascii=False).encode("utf-8")
+    return hashlib.sha256(blob).hexdigest()
+
+
+def _validate_pending_record(record):
+    """Schema validation for a pending-change record (spec §4.3 step 2).
+    Returns a problem string, or None."""
+    if not isinstance(record, dict):
+        return "record is not a JSON object"
+    if set(record.keys()) != _PENDING_RECORD_KEYS:
+        return "record keys do not match the pending-change schema"
+    if record["record_version"] != ALLOWLIST_RECORD_VERSION \
+            or isinstance(record["record_version"], bool):
+        return f"unsupported record_version {record['record_version']!r}"
+    pid = record["proposal_id"]
+    if not (isinstance(pid, str) and len(pid) == 32
+            and all(c in "0123456789abcdef" for c in pid)):
+        return "proposal_id is not 32 lowercase hex characters"
+    if record["op"] not in ("add", "remove"):
+        return f"unknown op {record['op']!r}"
+    if not isinstance(record["address"], str):
+        return "address is not a string"
+    tag = record["destination_tag"]
+    if tag is not None and (not isinstance(tag, int)
+                            or isinstance(tag, bool)
+                            or not 0 <= tag <= 2**32 - 1):
+        return "destination_tag out of range"
+    label = record["label"]
+    if record["op"] == "remove" and label is not None:
+        return "a remove record must not carry a label"
+    if label is not None:
+        prob = validate_allowlist_label(label)
+        if prob:
+            return f"label: {prob}"
+    digest = record["base_policy_digest"]
+    if not (isinstance(digest, str) and len(digest) == 64
+            and all(c in "0123456789abcdef" for c in digest)):
+        return "base_policy_digest is not a full sha256 hex digest"
+    for k in ("created_at", "expires_at"):
+        if not isinstance(record[k], int) or isinstance(record[k], bool):
+            return f"{k} is not an integer timestamp"
+    return None
+
+
+def _read_pending_record(path):
+    """Returns (record, problem)."""
+    try:
+        record = json.loads(path.read_text())
+    except (OSError, json.JSONDecodeError) as e:
+        return None, f"unreadable record ({e})"
+    prob = _validate_pending_record(record)
+    if prob:
+        return None, prob
+    return record, None
+
+
+def _load_profiles_tolerant():
+    """profiles.json's profiles dict for DISPLAY/COUNTING purposes, or
+    None when the file cannot be read. Unlike load_profiles this never
+    exits: a malformed profiles file must not break the diff render —
+    named proposals bound through it are simply unattributable."""
+    try:
+        raw = json.loads(PROFILES_PATH.read_text())
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+        return None
+    if not isinstance(raw, dict):
+        return None
+    profs = raw.get("profiles")
+    return profs if isinstance(profs, dict) else None
+
+
+def _resolved_policy_path():
+    return Path(POLICY_PATH).resolve()
+
+
+def _profile_policy_path_matches(profile):
+    pp = profile.get("policy_path") if isinstance(profile, dict) else None
+    if not pp:
+        return False
+    try:
+        return Path(os.path.expanduser(str(pp))).resolve() \
+            == _resolved_policy_path()
+    except (OSError, RuntimeError):
+        return False
+
+
+def _digest_pinned_profiles():
+    """Names (profiles-file order) of profiles that pin THIS policy
+    file's digest (spec §5.5.1)."""
+    profs = _load_profiles_tolerant()
+    if profs is None:
+        return []
+    return [name for name, pf in profs.items()
+            if _profile_policy_path_matches(pf)
+            and isinstance(pf, dict) and pf.get("policy_sha256")]
+
+
+def _count_policy_bound_proposals(base_digest):
+    """(invalidated, excluded, adhoc) over the pending proposals on
+    disk, counted at render time (spec §5.5.2). A proposal counts as
+    invalidated only when its named profile resolves to THIS policy
+    file AND the proposal's bound digest equals the current digest.
+    Ad hoc proposals are unattributed by construction and reported
+    separately; anything that cannot be attributed is excluded."""
+    invalidated = excluded = adhoc = 0
+    if not PROPOSALS_DIR.exists():
+        return invalidated, excluded, adhoc
+    profs = _load_profiles_tolerant()
+    for f in sorted(PROPOSALS_DIR.glob("*.json")):
+        try:
+            prop = json.loads(f.read_text())
+        except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+            excluded += 1
+            continue
+        if not isinstance(prop, dict):
+            excluded += 1
+            continue
+        pname = prop.get("profile")
+        if pname is None or pname == "adhoc-testnet":
+            adhoc += 1
+            continue
+        if not isinstance(pname, str):
+            # A malformed profile field (list/dict/number where a
+            # profile name belongs) makes the record unattributable —
+            # an EXCLUSION under §5.5.2, never a crash: the recount
+            # must complete so the ceremony can render (fix round 1,
+            # F3b). An unhashable value would otherwise kill
+            # profs.get() with a TypeError.
+            excluded += 1
+            continue
+        if profs is None:
+            excluded += 1
+            continue
+        try:
+            pf = profs.get(pname)
+            if not isinstance(pf, dict) or not pf.get("policy_path"):
+                excluded += 1
+                continue
+            if _profile_policy_path_matches(pf) \
+                    and prop.get("policy_sha256") == base_digest:
+                invalidated += 1
+        except (TypeError, ValueError):
+            excluded += 1
+            continue
+    return invalidated, excluded, adhoc
+
+
+def _allowlist_consequence_lines(base_digest):
+    """The §5.5 consequence block: (ordinary lines, profile lines).
+    Profile lines are returned separately because they render escaped
+    with truncation DISABLED (spec §4.2/F5)."""
+    invalidated, excluded, adhoc = _count_policy_bound_proposals(
+        base_digest)
+    lines = []
+    if invalidated:
+        lines.append(
+            f"applying changes the policy digest — {invalidated} "
+            f"pending proposal(s) bound to this policy file at the "
+            f"current digest will be invalidated (snapshot, counted "
+            f"just now)")
+    if excluded:
+        lines.append(
+            f"{excluded} further pending proposal(s) could not be "
+            f"attributed to a policy file and are not counted")
+    if adhoc:
+        lines.append(
+            f"{adhoc} ad hoc proposal(s) cannot be attributed to a "
+            f"specific policy file — the signer accepts any `--policy` "
+            f"file whose bytes match the bound digest — and are not "
+            f"counted")
+    profile_lines = [
+        f"profile {name} pins this policy's digest — signing under "
+        f"it is refused until you run `xrpl-sign sync-profile "
+        f"--profile {name}`"
+        for name in _digest_pinned_profiles()]
+    return lines, profile_lines
+
+
+def _render_allowlist_diff(op, address, destination_tag, label,
+                           policy_raw, base_digest):
+    """Render the change diff from LIVE state (spec §4.2): at propose
+    time and again inside approve's critical section — never stored
+    text. The first line states the operation from the validated op.
+    Ordinary lines are escaped and capped per line; the profile
+    consequence lines are escaped with truncation disabled."""
+    entries = (policy_raw or {}).get("destination_allowlist", []) or []
+    matches = [e for e in entries
+               if _allowlist_pair_matches(e, address, destination_tag)]
+    tag_txt = str(destination_tag) if destination_tag is not None \
+        else "none"
+    raw = []
+    if op == "add":
+        raw.append("add to the payment destination allowlist:")
+        raw.append(f"  address: {address}")
+        raw.append(f"  destination_tag: {tag_txt}")
+        if label is not None:
+            raw.append(f"  label: {label}")
+        raw.append("  added_at: set at apply time")
+        raw.append(f"  entries: {len(entries)} → {len(entries) + 1}")
+        raw.append("  payments to this pair become signable once applied")
+        raw.append("  for the first 24h after applying, the signing "
+                   "ceremony flags this destination "
+                   "⚠️ NEW DESTINATION")
+    else:
+        raw.append("remove from the payment destination allowlist:")
+        raw.append(f"  address: {address}")
+        raw.append(f"  destination_tag: {tag_txt}")
+        entry = matches[0] if matches else {}
+        if entry.get("label") is not None:
+            raw.append(f"  label: {entry['label']}")
+        added = entry.get("added_at")
+        if isinstance(added, int) and not isinstance(added, bool):
+            date = time.strftime("%Y-%m-%d", time.gmtime(added))
+            raw.append(f"  added_at: {added} ({date})")
+        else:
+            raw.append("  added_at: (pre-timestamping)")
+        raw.append(f"  entries: {len(entries)} → {len(entries) - 1}")
+        raw.append("  payments to this pair will be DENIED once applied")
+    lines = [safe_terminal_text(ln, max_len=512) for ln in raw]
+    cons, profile_lines = _allowlist_consequence_lines(base_digest)
+    lines += [safe_terminal_text(ln, max_len=512) for ln in cons]
+    lines += [safe_terminal_text(ln, max_len=None)
+              for ln in profile_lines]
+    return lines
+
+
+def _existing_entry_age_text(entry, now):
+    added = entry.get("added_at")
+    if isinstance(added, int) and not isinstance(added, bool):
+        return f"added {format_allowlist_age_long(max(0, now - added))}"
+    return "added before timestamping began"
+
+
+def _pending_slot_lines(now, policy_raw, base_digest):
+    """The pending-slot check (spec §4.1 step 7). Returns (blocked,
+    lines): expired records are deleted + audited and do not block; a
+    live record blocks and its diff is rendered; a malformed record
+    blocks with a refusal (cancel is the escape hatch)."""
+    pdir = allowlist_pending_dir()
+    if not pdir.exists():
+        return False, []
+    for path in sorted(pdir.glob("*.json")):
+        record, prob = _read_pending_record(path)
+        if record is None:
+            return True, [
+                "a pending allowlist change record exists but is "
+                f"malformed ({prob}) — refusing to record another",
+                "run `xrpl-trade allowlist cancel` to clear it"]
+        if now >= record["expires_at"]:
+            path.unlink(missing_ok=True)
+            audit("allowlist_change_expired", path.stem, None, "local",
+                  "-", "expired", note=f"change_hash={path.stem}")
+            continue
+        lines = ["a pending allowlist change already exists — "
+                 "refusing to record another:"]
+        lines += _render_allowlist_diff(
+            record["op"], record["address"], record["destination_tag"],
+            record["label"], policy_raw, base_digest)
+        lines.append(f"pending change hash: {path.stem}")
+        lines.append("approve it (`xrpl-trade allowlist approve "
+                     "--hash <hash>`) or cancel it (`xrpl-trade "
+                     "allowlist cancel`) first")
+        return True, lines
+    return False, []
+
+
+def _read_only_refusal_lines():
+    return ["READ-ONLY MODE: allowlist changes are disabled.",
+            "Run `xrpl-trade live` first if you want to change the "
+            "allowlist."]
+
+
+def allowlist_propose(op, address, tag_raw, label):
+    """`allowlist add/remove` (spec §5.1): validate, render the exact
+    diff, record ONE pending change. NEVER writes policy.json."""
+    action = "allowlist_add" if op == "add" else "allowlist_remove"
+    if is_read_only():
+        audit(action, None, None, "local", "-", "refused",
+              note="read-only mode")
+        return 1, _read_only_refusal_lines()
+    problem = _strict_classic_address_problem(address)
+    if problem is not None:
+        note = ("input looked like a seed/secret — refused"
+                if problem == SEED_WARNING else problem)
+        audit(action, None, None, "local", "-", "refused", note=note)
+        return 1, [problem]
+    tag, problem = _parse_cli_tag(tag_raw)
+    if problem is not None:
+        audit(action, None, None, "local", "-", "refused", note=problem)
+        return 1, [problem]
+    if op == "add" and label is not None:
+        problem = validate_allowlist_label(label)
+        if problem is not None:
+            audit(action, None, None, "local", "-", "refused",
+                  note=problem)
+            return 1, [problem]
+    with policy_lock():
+        try:
+            policy_raw, base_digest = _load_policy_raw_for_write()
+        except AllowlistError as e:
+            return 1, [str(e)]
+        entries = policy_raw.get("destination_allowlist", []) or []
+        matches = [e for e in entries
+                   if _allowlist_pair_matches(e, address, tag)]
+        now = int(time.time())
+        tag_txt = str(tag) if tag is not None else "none"
+        if op == "add" and matches:
+            lines = [f"{address} (destination tag {tag_txt}) is "
+                     f"already on the allowlist "
+                     f"({_existing_entry_age_text(matches[0], now)}) "
+                     f"— nothing to do."]
+            if len(matches) > 1:
+                lines.append(
+                    f"⚠ WARNING: this pair appears {len(matches)} "
+                    f"times in the allowlist — duplicates should not "
+                    f"exist; the file may have been edited by hand. "
+                    f"Nothing was written. `remove` will refuse "
+                    f"until the duplication is resolved.")
+            return 0, lines
+        if op == "remove" and not matches:
+            return 1, [f"{address} (destination tag {tag_txt}) is not "
+                       f"on the allowlist — nothing to remove."]
+        if op == "remove" and len(matches) > 1:
+            audit(action, None, None, "local", "-", "refused",
+                  note=f"duplicate entries: {len(matches)}")
+            return 1, [
+                f"⚠ REFUSED: this pair appears {len(matches)} times "
+                f"in the allowlist — duplicates should not exist; the "
+                f"file may have been edited by hand. Nothing was "
+                f"written."]
+        blocked, slot_lines = _pending_slot_lines(now, policy_raw,
+                                                  base_digest)
+        if blocked:
+            return 1, slot_lines
+        record = {
+            "record_version": ALLOWLIST_RECORD_VERSION,
+            "proposal_id": secrets.token_hex(16),
+            "op": op,
+            "address": address,
+            "destination_tag": tag,
+            "label": label if op == "add" else None,
+            "base_policy_digest": base_digest,
+            "created_at": now,
+            "expires_at": now + ALLOWLIST_PENDING_TTL_SECONDS,
+        }
+        change_hash = _allowlist_change_hash(record)
+        pdir = allowlist_pending_dir()
+        pdir.mkdir(parents=True, exist_ok=True)
+        final = pdir / f"{change_hash}.json"
+        tmp = pdir / f"{change_hash}.json.tmp"
+        try:
+            tmp.write_text(json.dumps(record, indent=2, sort_keys=True)
+                           + "\n")
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, final)
+        except OSError as e:
+            return 1, [f"could not record the pending change: {e}"]
+        audit(f"allowlist_{op}_proposed", change_hash, None, "local",
+              "-", "proposed",
+              note=f"address={address} destination_tag={tag}"
+                   + (f" label={label}" if label is not None else "")
+                   + f" change_hash={change_hash}")
+        lines = _render_allowlist_diff(op, address, tag, label,
+                                       policy_raw, base_digest)
+        lines += ["",
+                  f"pending change hash: {change_hash}",
+                  f"to apply:  xrpl-trade allowlist approve --hash "
+                  f"{change_hash}",
+                  "to cancel: xrpl-trade allowlist cancel",
+                  "this pending change expires in 1 hour"]
+        return 0, lines
+
+
+def allowlist_approve(supplied_hash, emit=None):
+    """`allowlist approve --hash <full>` (spec §4.3): ONE critical
+    section under the policy lock — read-only recheck, record
+    validation + hash recomputation, expiry, ONE raw policy snapshot,
+    staleness by digest, field revalidation, diff re-render, apply,
+    audit. No outcome other than the recorded change is possible.
+
+    `emit`, when given, is called with the re-rendered diff lines
+    INSIDE the critical section, immediately after the render and
+    BEFORE the policy file is replaced (spec §4.3 step 6 prints the
+    diff before step 7 applies it; fix round 1, F3a). The emitted
+    lines are the exact list the engine computed from the snapshot —
+    never a re-render — and the returned lines then carry only the
+    post-apply outcome."""
+    if not (isinstance(supplied_hash, str) and len(supplied_hash) == 64
+            and all(c in "0123456789abcdef" for c in supplied_hash)):
+        return 1, ["that is not a full change hash (64 hex "
+                   "characters) — copy the full hash from the "
+                   "add/remove output"]
+    with policy_lock():
+        if is_read_only():
+            audit("allowlist_approve", supplied_hash, None, "local",
+                  "-", "refused", note="read-only mode")
+            return 1, _read_only_refusal_lines()
+        path = allowlist_pending_dir() / f"{supplied_hash}.json"
+        if not path.exists():
+            audit("allowlist_approve", supplied_hash, None, "local",
+                  "-", "refused",
+                  note="no pending change with that hash")
+            return 1, ["no pending allowlist change with that hash "
+                       "— nothing applied"]
+        record, prob = _read_pending_record(path)
+        if record is None:
+            audit("allowlist_approve", supplied_hash, None, "local",
+                  "-", "refused",
+                  note=f"pending record malformed: {prob}")
+            return 1, [f"the pending allowlist change record is "
+                       f"malformed ({prob}) — refusing; nothing "
+                       f"applied"]
+        if _allowlist_change_hash(record) != supplied_hash:
+            audit("allowlist_approve", supplied_hash, None, "local",
+                  "-", "refused", note="change hash mismatch")
+            return 1, ["the pending record's contents do not match "
+                       "its change hash — refusing; nothing applied"]
+        now = int(time.time())
+        if now >= record["expires_at"]:
+            path.unlink(missing_ok=True)
+            audit("allowlist_change_expired", supplied_hash, None,
+                  "local", "-", "expired",
+                  note=f"change_hash={supplied_hash}")
+            audit("allowlist_approve", supplied_hash, None, "local",
+                  "-", "refused", note="pending change expired")
+            return 1, ["this pending allowlist change has expired — "
+                       "nothing applied; run the add/remove command "
+                       "again"]
+        try:
+            policy_raw, digest_now = _load_policy_raw_for_write()
+        except AllowlistError as e:
+            return 1, [str(e)]
+        if digest_now != record["base_policy_digest"]:
+            audit("allowlist_approve", supplied_hash, None, "local",
+                  "-", "refused",
+                  note="policy changed since the change was proposed "
+                       "(stale base digest)")
+            return 1, ["the policy has changed since this change was "
+                       "proposed — the pending change is stale and "
+                       "was NOT applied",
+                       "run `xrpl-trade allowlist cancel`, then "
+                       "propose the change again"]
+        problem = _strict_classic_address_problem(record["address"])
+        if problem is None and record["label"] is not None:
+            problem = validate_allowlist_label(record["label"])
+        if problem is not None:
+            audit("allowlist_approve", supplied_hash, None, "local",
+                  "-", "refused",
+                  note="recorded change failed revalidation")
+            return 1, [problem]
+        op = record["op"]
+        lines = _render_allowlist_diff(op, record["address"],
+                                       record["destination_tag"],
+                                       record["label"], policy_raw,
+                                       digest_now)
+        if emit is not None:
+            # The diff leaves the engine NOW — before the entries are
+            # mutated and before _write_policy_raw replaces the file —
+            # so what the operator reads is the snapshot's diff, shown
+            # while the policy on disk is still the old bytes.
+            emit(lines)
+            lines = []
+        entries = policy_raw.setdefault("destination_allowlist", [])
+        if op == "add":
+            new_entry = {"address": record["address"],
+                         "destination_tag": record["destination_tag"],
+                         "added_at": now}
+            if record["label"] is not None:
+                new_entry["label"] = record["label"]
+            entries.append(new_entry)
+        else:
+            idx = [i for i, e in enumerate(entries)
+                   if _allowlist_pair_matches(e, record["address"],
+                                              record["destination_tag"])]
+            if len(idx) != 1:
+                audit("allowlist_approve", supplied_hash, None,
+                      "local", "-", "refused",
+                      note="matching entry count changed under the "
+                           "digest check")
+                return 1, ["the allowlist no longer contains "
+                           "exactly one matching entry — NOT applied"]
+            del entries[idx[0]]
+        try:
+            digest_after = _write_policy_raw(policy_raw)
+        except (AllowlistError, OSError) as e:
+            # Write failed: nothing applied, no 'added' audit, and the
+            # pending record is KEPT so the operator can retry
+            # (spec §9 test 21).
+            return 1, [f"could not write the policy file: {e}"]
+        note = (f"address={record['address']} "
+                f"destination_tag={record['destination_tag']}"
+                + (f" label={record['label']}"
+                   if record["label"] is not None else "")
+                + f" change_hash={supplied_hash}"
+                + f" policy_digest_before={digest_now}"
+                + f" policy_digest_after={digest_after}")
+        try:
+            audit("allowlist_add" if op == "add" else "allowlist_remove",
+                  supplied_hash, None, "local", "-",
+                  "added" if op == "add" else "removed", note=note)
+        except Exception as e:  # noqa: BLE001 — spec §5.6 partial outcome
+            path.unlink(missing_ok=True)
+            return 1, [
+                f"⚠️ PARTIAL OUTCOME — this allowlist change WAS "
+                f"applied, but its audit record could not be written "
+                f"({e}).",
+                f"Policy is now at digest {digest_after[:16]}…. The "
+                f"audit log is missing this change. Check "
+                f"~/.xrpl/audit.log and the disk state before further "
+                f"allowlist operations. Do NOT re-run approve — the "
+                f"change is already in effect and the pending record "
+                f"has been cleared."]
+        path.unlink(missing_ok=True)
+        lines += ["",
+                  f"✓ allowlist {op} applied — policy sha256 now "
+                  f"{digest_after[:16]}…"]
+        return 0, lines
+
+
+def allowlist_cancel():
+    """`allowlist cancel` (spec §3.3): delete the pending record.
+    Works in read-only mode — cancelling only ever removes a pending
+    change, never applies one."""
+    with policy_lock():
+        pdir = allowlist_pending_dir()
+        paths = sorted(pdir.glob("*.json")) if pdir.exists() else []
+        if not paths:
+            return 0, ["no pending allowlist change to cancel"]
+        path = paths[0]
+        stem = path.stem
+        record, _prob = _read_pending_record(path)
+        now = int(time.time())
+        path.unlink(missing_ok=True)
+        if record is not None and now >= record["expires_at"]:
+            audit("allowlist_change_expired", stem, None, "local", "-",
+                  "expired", note=f"change_hash={stem}")
+            return 0, [f"the pending allowlist change ({stem[:16]}…) "
+                       f"had already expired — cleared"]
+        if record is not None:
+            audit("allowlist_change_cancelled", stem, None, "local",
+                  "-", "cancelled",
+                  note=f"op={record['op']} address={record['address']} "
+                       f"destination_tag={record['destination_tag']} "
+                       f"change_hash={stem}")
+            tag_txt = str(record["destination_tag"]) \
+                if record["destination_tag"] is not None else "none"
+            return 0, [f"pending allowlist change cancelled: "
+                       f"{record['op']} {record['address']} "
+                       f"(destination tag {tag_txt}) — change hash "
+                       f"{stem}"]
+        audit("allowlist_change_cancelled", stem, None, "local", "-",
+              "cancelled", note="record was malformed")
+        return 0, ["pending allowlist change record was malformed — "
+                   "cleared"]
+
+
+def allowlist_list():
+    """`allowlist list` (spec §3.2): full addresses, tags, ages,
+    labels, and the full current policy digest in the header. Works
+    in read-only mode."""
+    try:
+        policy_raw, digest = _load_policy_raw_for_write()
+    except AllowlistError as e:
+        return 1, [str(e)]
+    entries = policy_raw.get("destination_allowlist", []) or []
+    lines = [f"payment destination allowlist — {len(entries)} entries",
+             f"policy sha256: {digest}"]
+    if not entries:
+        lines.append("no destinations yet — add one with `xrpl-trade "
+                     "allowlist add --address <address>`")
+    now = int(time.time())
+    for e in entries:
+        tag = e.get("destination_tag")
+        tag_txt = str(tag) if tag is not None else "—"
+        added = e.get("added_at")
+        if isinstance(added, int) and not isinstance(added, bool):
+            date = time.strftime("%Y-%m-%d", time.gmtime(added))
+            age = max(0, now - added)
+            age_txt = f"added {date}, {format_allowlist_age_long(age)}"
+            if age < ALLOWLIST_NEW_DESTINATION_SECONDS:
+                age_txt += " ⚠ NEW — in the 24h warning window"
+        else:
+            age_txt = "(pre-timestamping)"
+        line = f"{e.get('address')}  tag {tag_txt}  {age_txt}"
+        if e.get("label") is not None:
+            line += f"  {e['label']}"
+        lines.append(safe_terminal_text(line, max_len=512))
+    return 0, lines
 
 
 def decode_nft_uri(uri_hex, limit=90):
@@ -2985,8 +3924,229 @@ def tx_spends(tx):
         amt = tx.get("Amount")
         if tx.get("Owner") is not None and isinstance(amt, str):
             add("XRP", Decimal(drops_to_xrp(amt)))
+    if ttype == "Batch":
+        # Total batch spend: every inner's spend (inner fees are "0")
+        # plus the outer fee exactly once. Per-inner detail lives in
+        # batch_spends(); this total is what generic callers may use.
+        _per_inner, total = batch_spends(tx)
+        return total
     add("XRP", Decimal(drops_to_xrp(tx.get("Fee", "0"))))
     return spends
+
+
+# ---------- Batch (XLS-56) validation, fees, hashes, outcomes ----------
+
+def _inner_allowed_fields(ttype):
+    """The inner-tx field schema: the standalone schema adapted by exactly
+    the four documented fields (spec §4 parity) — Flags is REQUIRED
+    (tfInnerBatchTxn), LastLedgerSequence is FORBIDDEN (carried by the
+    outer only), Fee and SigningPubKey are checked separately because
+    their VALUES, not their presence, are adapted."""
+    return (ALLOWED_FIELDS.get(ttype, COMMON_FIELDS)
+            | {"Flags"}) - {"LastLedgerSequence"}
+
+
+def validate_inner_amounts(inner: dict) -> list:
+    """validate_amounts() for a Batch inner, via the documented adaptation.
+
+    The standalone validator requires a positive Fee and a
+    LastLedgerSequence; inners carry Fee "0" and no LastLedgerSequence by
+    design. So the EXISTING function runs on a shallow copy with exactly
+    those two fields adapted (Fee -> "1", LastLedgerSequence -> 1), and
+    the real values are enforced by validate_batch_wire(). Every amount
+    check itself is the standalone code, unchanged."""
+    adapted = dict(inner)
+    adapted["Fee"] = "1"
+    adapted["LastLedgerSequence"] = 1
+    return validate_amounts(adapted)
+
+
+def validate_batch_wire(tx: dict) -> list:
+    """Pure wire-shape validation of a Batch outer + every inner (spec §4).
+
+    No network, no policy: this is the shape/account/flag/sequence layer
+    that BOTH the proposer (§3, first pass) and the signer (§4,
+    authoritative) run on the RAW wire dicts before any SDK conversion.
+    Returns a list of problems (empty = valid).
+    """
+    problems = []
+    if tx.get("TransactionType") != "Batch":
+        return ["transaction is not a Batch"]
+    problems.extend(validate_tx_shape(tx, ["Batch"]))
+    flags = tx.get("Flags")
+    if flags != BATCH_MODE_ALL_OR_NOTHING:
+        problems.append(
+            f"Batch Flags {flags!r} != tfAllOrNothing "
+            f"({BATCH_MODE_ALL_OR_NOTHING}) — v1 allows exactly one mode "
+            f"flag (zero or several mode flags are refused)")
+    raws = tx.get("RawTransactions")
+    if not isinstance(raws, list):
+        problems.append("Batch RawTransactions is not a list — refusing")
+        return problems
+    if not (BATCH_MIN_INNERS <= len(raws) <= BATCH_MAX_INNERS):
+        problems.append(
+            f"Batch has {len(raws)} inners — v1 requires "
+            f"{BATCH_MIN_INNERS}..{BATCH_MAX_INNERS}")
+    outer_seq = tx.get("Sequence")
+    for i, entry in enumerate(raws):
+        label = f"inner #{i + 1}"
+        if not isinstance(entry, dict) or set(entry) != {"RawTransaction"} \
+                or not isinstance(entry.get("RawTransaction"), dict):
+            problems.append(
+                f"{label}: malformed RawTransaction wrapper (must be a "
+                f"single-key {{'RawTransaction': {{...}}}} object)")
+            continue
+        inner = entry["RawTransaction"]
+        itype = inner.get("TransactionType")
+        if itype == "Batch":
+            problems.append(f"{label}: nested Batch is denied")
+            continue
+        if itype not in BATCH_INNER_TYPES:
+            problems.append(
+                f"{label}: inner type {itype!r} is not a v1 inner type "
+                f"{list(BATCH_INNER_TYPES)} — refusing")
+            continue
+        problems.extend(
+            f"{label}: {p}" for p in validate_tx_shape(
+                inner, BATCH_INNER_TYPES,
+                allowed_override=_inner_allowed_fields(itype)))
+        if inner.get("Account") != tx.get("Account"):
+            problems.append(
+                f"{label}: inner Account {inner.get('Account')!r} != "
+                f"outer Account {tx.get('Account')!r} — single-account "
+                f"batches only")
+        if "TxnSignature" in inner:
+            problems.append(f"{label}: inner carries TxnSignature — denied")
+        if inner.get("SigningPubKey") != "":
+            problems.append(
+                f"{label}: inner SigningPubKey must be present and empty")
+        if str(inner.get("Fee")) != "0":
+            problems.append(
+                f"{label}: inner Fee must be \"0\", got "
+                f"{inner.get('Fee')!r}")
+        if inner.get("Flags") != TF_INNER_BATCH_TXN:
+            problems.append(
+                f"{label}: inner Flags must be exactly tfInnerBatchTxn "
+                f"({TF_INNER_BATCH_TXN}), got {inner.get('Flags')!r}")
+        if "LastLedgerSequence" in inner:
+            problems.append(
+                f"{label}: inner carries LastLedgerSequence — only the "
+                f"outer may")
+        if isinstance(outer_seq, int) and inner.get("Sequence") != outer_seq + i + 1:
+            problems.append(
+                f"{label}: inner Sequence {inner.get('Sequence')!r} != "
+                f"outer Sequence + {i + 1} ({outer_seq + i + 1}) — "
+                f"consecutive sequences required")
+    return problems
+
+
+def batch_fee_drops(n_inners: int, open_ledger_fee, base_fee) -> int:
+    """The v1 Batch fee rule (spec §3, pinned in Phase 0):
+    Fee = (N + 2) x max(open_ledger_fee, base_fee), whole drops.
+
+    The `fee` RPC quotes open_ledger_fee for ONE reference transaction;
+    the (N + 2) factor is the explicit Batch scaling (one Batch overhead
+    + the outer + one reference cost per inner, single signer). Any
+    fractional intermediate rounds UP."""
+    import math
+    b = max(Decimal(str(open_ledger_fee)), Decimal(str(base_fee)))
+    return int(math.ceil((Decimal(n_inners) + 2) * b))
+
+
+# ---------- standalone proposal fee rule (fee-estimation fix) ----------
+# Design note 2026-12-07, §9 decisions LOCKED by Mike the same day.
+# xrpl-py's autofill derives its fee from the `fee` RPC's median_fee,
+# a network statistic polluted by other people's high-fee traffic
+# (2026-11-25: base/open read 10 drops while the median read 5000 and
+# autofill returned 5985). The standalone proposer therefore issues
+# its OWN fee RPC and applies the rule below; median_fee is never an
+# input. Same shape as the Batch rule above — own fee RPC,
+# max(open, base), whole drops, refusal instead of clamping — with a
+# pure cushion factor instead of Batch's (N + 2) scaling, because a
+# standalone proposal is exactly one reference transaction.
+
+FEE_INPUT_SANITY_CEILING_DROPS = 100_000
+STANDALONE_FEE_CUSHION = 2
+
+
+class FeeInputError(ValueError):
+    """The fee RPC's answer cannot support a proposal fee — the
+    proposer must stop (fail closed), never fall back to another
+    fee source."""
+
+
+def _fee_input_drops(value, name) -> Decimal:
+    """One fee-RPC drop figure, validated: present, numeric, finite,
+    positive, and at or below the sanity ceiling. Anything else is
+    garbage input, not a fee worth paying (design note §4.3)."""
+    if value is None or isinstance(value, bool):
+        raise FeeInputError(f"{name} is missing or not a number: "
+                            f"{value!r}")
+    try:
+        d = Decimal(str(value))
+    except Exception:  # noqa: BLE001 — any parse failure is garbage
+        raise FeeInputError(f"{name} is not numeric: {value!r}")
+    if not d.is_finite() or d <= 0:
+        raise FeeInputError(f"{name} must be positive, got {value!r}")
+    if d > FEE_INPUT_SANITY_CEILING_DROPS:
+        raise FeeInputError(
+            f"{name} is {value!r} — above the sanity ceiling of "
+            f"{FEE_INPUT_SANITY_CEILING_DROPS} drops; treating the "
+            f"fee RPC answer as garbage")
+    return d
+
+
+def validated_fee_inputs(open_ledger_fee, base_fee):
+    """(open_ledger_fee, base_fee) as validated Decimals."""
+    return (_fee_input_drops(open_ledger_fee, "open_ledger_fee"),
+            _fee_input_drops(base_fee, "base_fee"))
+
+
+def standalone_fee_drops(open_ledger_fee, base_fee) -> int:
+    """The standalone fee rule: Fee = ceil(2 x max(open_ledger_fee,
+    base_fee)), whole drops. Raises FeeInputError on unusable inputs."""
+    import math
+    open_d, base_d = validated_fee_inputs(open_ledger_fee, base_fee)
+    return int(math.ceil(Decimal(STANDALONE_FEE_CUSHION)
+                         * max(open_d, base_d)))
+
+
+def derive_inner_hashes(tx: dict) -> list:
+    """Expected inner tx hashes, derived from the outer's committed
+    RawTransactions (spec §5): the standard transaction-ID construction,
+    SHA-512Half(0x54584E00 || binary serialization of the inner wire
+    dict exactly as committed). Verified against live records in
+    Phase 0 (9/9 inners across 4 batches)."""
+    hashes = []
+    for entry in tx.get("RawTransactions", []):
+        inner = entry["RawTransaction"]
+        blob = bytes.fromhex(tx_binary(inner))
+        digest = hashlib.sha512(
+            bytes.fromhex("54584E00") + blob).digest()[:32]
+        hashes.append(digest.hex().upper())
+    return hashes
+
+
+def batch_spends(tx: dict):
+    """(per_inner_spends, total_spends) for a Batch (spec §4).
+
+    per_inner_spends: one spends dict per inner (tx_spends of the inner;
+    inner fees are "0" so nothing is added for them). total_spends: the
+    per-asset sums across inners PLUS the outer fee exactly once (XRP).
+    """
+    from xrpl.utils import drops_to_xrp
+    per_inner = []
+    total = {}
+    for entry in tx.get("RawTransactions", []):
+        inner = entry.get("RawTransaction", {})
+        spends = tx_spends(inner)
+        per_inner.append(spends)
+        for asset, amt in spends.items():
+            total[asset] = total.get(asset, Decimal(0)) + amt
+    fee = Decimal(drops_to_xrp(str(tx.get("Fee", "0"))))
+    if fee > 0:
+        total["XRP"] = total.get("XRP", Decimal(0)) + fee
+    return per_inner, total
 
 
 # ---------- policy ----------
@@ -3144,7 +4304,8 @@ def validate_policy(pol):
                                     f"an object")
                     continue
                 for k in e:
-                    if k not in ("address", "destination_tag", "added_at"):
+                    if k not in ("address", "destination_tag", "added_at",
+                                 "label"):
                         problems.append(f"destination_allowlist[{i}] "
                                         f"unknown key {k!r} — refusing")
                 if not is_valid_classic_address(e.get("address", "")):
@@ -3164,6 +4325,17 @@ def validate_policy(pol):
                     _policy_int(e["added_at"],
                                 f"destination_allowlist[{i}].added_at",
                                 problems, lo=0)
+                # label (allowlist spec §5.3): display-only, written only
+                # by the allowlist ceremony. Must be a string of 1-40
+                # characters with no control/format characters. NOTE: a
+                # policy carrying labels fails validation on a PRE-RELEASE
+                # signer (unknown key) — fail-closed by design; the
+                # release note carries the downgrade warning.
+                if "label" in e:
+                    lab_problem = validate_allowlist_label(e["label"])
+                    if lab_problem:
+                        problems.append(f"destination_allowlist[{i}] "
+                                        f"label: {lab_problem}")
 
     for key in ("max_deviation_bps", "max_spread_bps"):
         if key in pol:
@@ -3184,7 +4356,7 @@ def validate_policy(pol):
             problems.append("allowed_tx_types must be a list of strings")
         else:
             for t in att:
-                if t not in DEFAULT_ALLOWED_TX_TYPES:
+                if t not in SUPPORTED_TX_TYPES:
                     problems.append(f"allowed_tx_types has unsupported "
                                     f"transaction type {t!r} — refusing")
 
@@ -3236,6 +4408,44 @@ def validate_policy(pol):
     return pol
 
 
+def _merge_policy(pol):
+    """DEFAULT_POLICY merged UNDER the file's contents (load_policy's
+    long-standing semantics)."""
+    merged = dict(DEFAULT_POLICY)
+    for k, v in pol.items():
+        if isinstance(v, dict) and isinstance(merged.get(k), dict):
+            sub = dict(merged[k])
+            sub.update(v)
+            merged[k] = sub
+        else:
+            merged[k] = v
+    return merged
+
+
+def _parse_policy_bytes(raw_bytes, p):
+    """Parse + version-check + strictly validate policy bytes.
+
+    Shared by load_policy and load_policy_snapshot so both enforce the
+    identical gates. sys.exit with load_policy's messages on any problem.
+    """
+    try:
+        pol = json.loads(raw_bytes.decode("utf-8"))
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        sys.exit(f"Policy file is not valid JSON: {p}")
+    if not isinstance(pol, dict) or pol.get("policy_version") != POLICY_VERSION:
+        ver = pol.get("policy_version") if isinstance(pol, dict) else None
+        sys.exit(f"Policy is v{ver}, signer requires "
+                 f"v{POLICY_VERSION} — run `xrpl-sign migrate-policy`.")
+    # Strict schema validation BEFORE the policy is trusted. Unknown keys,
+    # wrong types ("false" enabling the buy side), and non-finite limits
+    # are rejected here — never merged into the live policy.
+    try:
+        validate_policy(pol)
+    except PolicyError as ex:
+        sys.exit(f"policy schema violation: {ex}")
+    return pol
+
+
 def load_policy(path=None):
     p = Path(path) if path else POLICY_PATH
     if not p.exists():
@@ -3254,15 +4464,26 @@ def load_policy(path=None):
         validate_policy(pol)
     except PolicyError as ex:
         sys.exit(f"policy schema violation: {ex}")
-    merged = dict(DEFAULT_POLICY)
-    for k, v in pol.items():
-        if isinstance(v, dict) and isinstance(merged.get(k), dict):
-            sub = dict(merged[k])
-            sub.update(v)
-            merged[k] = sub
-        else:
-            merged[k] = v
-    return merged
+    return _merge_policy(pol)
+
+
+def load_policy_snapshot(path=None):
+    """Read the policy file's bytes EXACTLY ONCE (allowlist spec §5.5.3).
+
+    Returns (merged_policy, sha256_hex) where the digest is computed
+    over the very bytes that were parsed, validated, and merged — so a
+    caller can check a bound/pinned digest against the snapshot and
+    then enforce THAT policy object, never a second read. The signer's
+    approve path uses this so the bytes enforced are provably the
+    bytes whose digest was checked.
+    """
+    p = Path(os.path.expanduser(path)) if path else POLICY_PATH
+    if not p.exists():
+        sys.exit(f"No policy file. Run `xrpl-sign init-policy` first ({p}).")
+    raw_bytes = p.read_bytes()
+    digest = hashlib.sha256(raw_bytes).hexdigest()
+    pol = _parse_policy_bytes(raw_bytes, p)
+    return _merge_policy(pol), digest
 
 
 def check_protected_files(extra=()):
@@ -3287,8 +4508,8 @@ def check_protected_files(extra=()):
     # `extra` covers giveaway-mode files: the giveaway policy and
     # giveaway.json (which may hold the donation-wallet seed).
     for p in (POLICY_PATH, PROFILES_PATH, APPROVED_PATH, FAVORITES_PATH,
-              STATE_PATH, STATE_LOCK_PATH, AUDIT_PATH, AUTOPILOT_PATH,
-              *extra):
+              STATE_PATH, STATE_LOCK_PATH, policy_lock_path(), AUDIT_PATH,
+              AUTOPILOT_PATH, *extra):
         if not p.exists():
             continue
         st = p.stat()
@@ -3546,6 +4767,121 @@ class SpentTracker:
             self._save({"entries": entries})
         return [], rid
 
+    def _deny_batch(self, per_inner_spends, total_spends, entries,
+                    policy) -> list:
+        """The Batch limit semantics (spec §4), pure given the current
+        entries. Shared by check_batch (provisional) and
+        try_reserve_batch (atomic) so the check and the reservation can
+        never diverge:
+
+        - every asset touched must have a configured limit (fail
+          closed);
+        - per-transaction limits apply PER INNER, per asset — an
+          asset's per-tx cap is NEVER applied to a non-XRP aggregate
+          (SOL closeout round 2, finding 1: try_reserve's standalone
+          _deny applied per-tx caps to the batch aggregate for every
+          asset, which is not the §4 rule);
+        - the ONE aggregate per-transaction check is XRP: the XRP
+          per-tx cap applies to the TOTAL XRP leaving the account in
+          the batch (inner XRP spends + the outer fee, counted once)
+          — matching standalone semantics, where a tx's spend and its
+          fee are checked together;
+        - the rolling-24h caps apply to the per-asset aggregates."""
+        denials = []
+        for spends in list(per_inner_spends) + [total_spends]:
+            denials.extend(self._validate_spends(spends))
+        if denials:
+            return denials
+        totals = self._totals(entries)
+        limits = policy.get("spend_limits", {})
+        assets = set(total_spends)
+        for spends in per_inner_spends:
+            assets |= set(spends)
+        for asset in sorted(assets):
+            if asset not in limits:
+                denials.append(
+                    f"no spend limit configured for {asset} — fail "
+                    f"closed (add it to spend_limits or remove the "
+                    f"asset)")
+        for idx, spends in enumerate(per_inner_spends):
+            for asset, amt in spends.items():
+                lim = limits.get(asset)
+                if lim is not None and amt > Decimal(lim["per_tx"]):
+                    denials.append(
+                        f"inner #{idx + 1}: {asset} spend {amt} > "
+                        f"per-tx limit {lim['per_tx']}")
+        xrp_total = total_spends.get("XRP")
+        if xrp_total is not None and "XRP" in limits:
+            lim = limits["XRP"]
+            if xrp_total > Decimal(lim["per_tx"]):
+                denials.append(
+                    f"XRP total spend {xrp_total} (inner spends + "
+                    f"outer fee) > per-tx limit {lim['per_tx']}")
+        for asset, amt in total_spends.items():
+            lim = limits.get(asset)
+            if lim is not None:
+                day = totals.get(asset, Decimal(0))
+                if day + amt > Decimal(lim["per_day"]):
+                    denials.append(
+                        f"{asset} rolling-24h spend would be "
+                        f"{day + amt} > per-day limit "
+                        f"{lim['per_day']} (used {day})")
+        return denials
+
+    def check_batch(self, per_inner_spends, total_spends, policy) -> list:
+        """Batch spend check (spec §4) — provisional, does not mutate.
+        Semantics: _deny_batch (per-inner per-tx limits, the aggregate
+        XRP per-tx cap, aggregate rolling-24h caps)."""
+        with self._locked():
+            entries = self._prune(self._load()["entries"], int(time.time()))
+            return self._deny_batch(per_inner_spends, total_spends,
+                                    entries, policy)
+
+    def try_reserve_batch(self, per_inner_spends, total_spends, policy):
+        """Atomically check the §4 Batch limits AND record the batch's
+        ONE reservation (the per-asset totals, fee counted once).
+
+        Returns (denials, reservation_id). Empty denials = reserved.
+        This is the ONLY reservation path a Batch may take: the
+        standalone try_reserve applies per-tx caps to aggregates,
+        which diverges from §4 (SOL closeout round 2, finding 1)."""
+        import uuid
+        rid = uuid.uuid4().hex[:16]
+        with self._locked():
+            now = int(time.time())
+            entries = self._prune(self._load()["entries"], now)
+            denials = self._deny_batch(per_inner_spends, total_spends,
+                                       entries, policy)
+            if denials:
+                return denials, None
+            for asset, amt in total_spends.items():
+                entries.append({"rid": rid, "ts": now, "asset": asset,
+                                "amount": str(amt), "status": "pending",
+                                "tx_hash": None, "last_ledger": None})
+            self._save({"entries": entries})
+        return [], rid
+
+    def mark_batch(self, rid, outer_hash, network=None):
+        """Durably mark a reservation's entries as Batch-owned (keyed
+        by the outer hash). A Batch hold may resolve ONLY through §5
+        Batch evidence — the marker is what stops sweep_pending and
+        audit-log recovery from ever routing the hold through
+        standalone reconciliation when the persisted Batch record is
+        missing or unreadable (SOL closeout round 2, finding 3). The
+        bound network is stamped alongside the marker (round 3,
+        finding 3): if the record file is later lost, the stamp is
+        what lets recovery rebuild the record AND verify the Batch
+        on its own network — a search on any other network proves
+        nothing about it."""
+        with self._locked():
+            st = self._load()
+            for e in st["entries"]:
+                if e.get("rid") == rid:
+                    e["batch"] = outer_hash
+                    if network:
+                        e["batch_network"] = network
+            self._save(st)
+
     # ---- synthetic count reservations (NFT mint quota) ----
     #
     # A mint is not a currency spend, but the rolling cap needs the same
@@ -3679,7 +5015,8 @@ class SpentTracker:
             return False
         return False
 
-    def sweep_pending(self, client):
+    def sweep_pending(self, client, client_network=None,
+                      client_factory=None):
         """Resolve ambiguous pending reservations against the ledger (P1-3).
 
         For each bound pending entry whose LastLedgerSequence has passed
@@ -3691,6 +5028,22 @@ class SpentTracker:
           node's complete_ledgers must cover [submit_ledger, last_ledger].
           Anything less (tooBusy, timeouts, pruned history, unvalidated
           data) keeps the entry pending. Never release on a guess.
+
+        Batch reservations additionally bind to their SAVED network
+        (SOL closeout round 3, finding 3): `client` serves the
+        caller's current context, declared via `client_network`; a
+        Batch is verified ONLY on the network its record (or, for a
+        lost record, its reservation stamp) binds — via `client` when
+        that is the bound network, else via `client_factory(network)`
+        (default try_make_client). A Batch whose bound network has
+        no constructable client stays unresolved; evidence from any
+        other network — including a non-inclusion "proof" — is never
+        applied to it. Callers that do not declare `client_network`
+        cannot resolve Batch holds at all (fail closed). And once a
+        Batch outcome IS computed from bound-network evidence, it is
+        applied before — and independently of — the standalone
+        ledger-height gate: the caller's validated height never
+        gates a Batch settlement (round 4, finding 3).
         """
         from xrpl.models.requests import Ledger, Tx
         from xrpl.utils import drops_to_xrp
@@ -3711,8 +5064,143 @@ class SpentTracker:
             except Exception:  # noqa: BLE001
                 self._save({"entries": entries})
                 return  # cannot tell — keep everything pending
+            # Batch reservations resolve by the §5 rules, not by the
+            # outer result alone (spec §4): a persisted batch record for
+            # the tx hash routes the WHOLE reservation through
+            # verify_batch_outcome(). Outcomes are computed once per
+            # distinct batch hash, before the per-entry loop.
+            # A reservation is Batch-owned when a record exists OR the
+            # entries carry the durable batch marker (mark_batch). A
+            # Batch-owned hold whose record is missing/unreadable is
+            # reconstructed from the ledger itself — and if that fails
+            # it stays HELD (unresolved). It NEVER falls through to the
+            # standalone reconciliation below (SOL closeout round 2,
+            # finding 3).
+            # Batch verification is bound to each Batch's SAVED
+            # network (round 3, finding 3): clients are resolved per
+            # network and cached for the sweep; the LLS gate uses the
+            # BOUND network's validated ledger, not the caller's.
+            net_clients = {}
+            net_cur = {}
+
+            def batch_client(network):
+                if network is None:
+                    return None
+                if network not in net_clients:
+                    c = None
+                    if client_network is not None \
+                            and network == client_network:
+                        c = client
+                    elif client_factory is not None:
+                        try:
+                            c = client_factory(network)
+                        except Exception:  # noqa: BLE001
+                            c = None
+                    else:
+                        c = try_make_client(network)
+                    net_clients[network] = c
+                return net_clients[network]
+
+            def batch_cur(network, bclient):
+                if network not in net_cur:
+                    try:
+                        net_cur[network] = int(bclient.request(
+                            Ledger(ledger_index="validated")
+                        ).result["ledger_index"])
+                    except Exception:  # noqa: BLE001
+                        net_cur[network] = None
+                return net_cur[network]
+
+            batch_outcomes = {}
+            batch_owned = set()
+            for e in bound:
+                h = e["tx_hash"]
+                if h in batch_outcomes:
+                    continue
+                rec = load_batch_record(h)
+                if rec is None and not e.get("batch"):
+                    continue  # not a Batch reservation
+                batch_owned.add(h)
+                # The bound network: the (validated) record's network
+                # is authoritative; for a missing/invalid record, the
+                # network stamped on the reservation entries at bind
+                # time (mark_batch / audit rebuild). Unknown network
+                # -> the hold stays unresolved: no other network's
+                # evidence may settle it.
+                network = rec.get("network") if rec else None
+                if network is None:
+                    network = next(
+                        (x.get("batch_network") for x in bound
+                         if x["tx_hash"] == h
+                         and x.get("batch_network")), None)
+                bclient = batch_client(network)
+                if bclient is None:
+                    batch_outcomes[h] = (
+                        "unresolved",
+                        {"outer_hash": h, "network": network,
+                         "reason": "bound network unavailable"})
+                    continue
+                bcur = batch_cur(network, bclient)
+                if bcur is None or int(e["last_ledger"]) >= int(bcur):
+                    continue  # not yet provable on its OWN network
+                if rec is None:
+                    rec = reconstruct_batch_record(
+                        bclient, h, e.get("submit_ledger"),
+                        e.get("last_ledger"), network=network)
+                if rec is None:
+                    batch_outcomes[h] = (
+                        "unresolved",
+                        {"outer_hash": h, "record_missing": True})
+                else:
+                    batch_outcomes[h] = verify_batch_outcome(
+                        bclient, h, rec["inner_hashes"],
+                        rec.get("submit_ledger"), rec.get("last_ledger"))
             keep = []
+            fee_retained_for = set()
             for e in entries:
+                if e.get("status") == "pending" and e.get("tx_hash") \
+                        and e["tx_hash"] in batch_outcomes:
+                    # A Batch outcome — computed from evidence on the
+                    # Batch's BOUND network — applies BEFORE, and
+                    # independently of, the standalone ledger-height
+                    # gate below (SOL closeout round 4, finding 3):
+                    # `cur` is the CALLER context's validated height,
+                    # which describes the caller's network, not the
+                    # Batch's. Gating Batch settlement on it left a
+                    # reservation pending even when its bound network
+                    # had returned the validated outer and every
+                    # inner, whenever the caller's height was below
+                    # the Batch's LastLedgerSequence.
+                    status, det = batch_outcomes[e["tx_hash"]]
+                    if status == "success":
+                        e["status"] = "confirmed"
+                        keep.append(e)
+                    elif status == "rollback":
+                        if det.get("outer_fee_charged") is None:
+                            # The charged fee is unknown — settling
+                            # would retain the wrong amount. Keep the
+                            # hold (SOL closeout round 2, finding 2).
+                            keep.append(e)
+                        else:
+                            # Drop the trade entries; the consumed outer
+                            # fee is retained ONCE per batch (below).
+                            fee_retained_for.add(e["tx_hash"])
+                    elif status == "not_included":
+                        pass  # proven never landed -> release in full
+                    else:  # unresolved — keep the hold
+                        keep.append(e)
+                    continue
+                if e.get("status") == "pending" \
+                        and (e.get("batch")
+                             or e.get("tx_hash") in batch_owned):
+                    # Batch-owned but no outcome was computed (e.g. its
+                    # LastLedgerSequence has not passed on the bound
+                    # network): the hold stays pending — never
+                    # standalone reconciliation. The hash-level check
+                    # covers the unmarked sibling entries of a marked
+                    # reservation.
+                    keep.append(e)
+                    continue
                 if not (e.get("status") == "pending" and e.get("tx_hash")
                         and e.get("last_ledger")
                         and int(e["last_ledger"]) < int(cur)):
@@ -3756,7 +5244,832 @@ class SpentTracker:
                                      f"({res})")
                         keep.append(e)
                     # else: nothing was consumed -> drop the entry
+            for h in fee_retained_for:
+                _status, det = batch_outcomes[h]
+                try:
+                    # Retain the fee ACTUALLY charged (metadata balance
+                    # delta), never the specified Fee — tecINSUFF_FEE
+                    # can charge less, and the supplied Fee cannot
+                    # establish the charged amount (SOL closeout
+                    # round 2, finding 2). verify_batch_outcome only
+                    # returns "rollback" when the charged fee is known,
+                    # and the per-entry loop re-checks it above.
+                    fee_xrp = Decimal(drops_to_xrp(
+                        str(det.get("outer_fee_charged"))))
+                except Exception:  # noqa: BLE001
+                    fee_xrp = Decimal(0)
+                if fee_xrp > 0:
+                    keep.append({
+                        "rid": f"fee-{h[:16]}",
+                        "ts": now,
+                        "asset": "XRP",
+                        "amount": str(fee_xrp),
+                        "status": "confirmed",
+                        "tx_hash": h,
+                        "last_ledger": None,
+                        "submit_ledger": None,
+                        "note": "fee consumed by rolled-back Batch",
+                    })
             self._save({"entries": keep})
+
+def batch_record_path(outer_hash):
+    return BATCH_RECORDS_DIR / f"batch-{outer_hash}.json"
+
+
+def save_batch_record(record):
+    """Persist a Batch submission record BEFORE submission (spec §4):
+    bound network, submission ledger range, outer hash, and every
+    expected inner hash — so post-submission verification, pending
+    reconciliation, and audit-log recovery can all repeat the §5
+    checks from persisted data. Owner-only file."""
+    BATCH_RECORDS_DIR.mkdir(parents=True, exist_ok=True)
+    path = batch_record_path(record["outer_hash"])
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(record, indent=2))
+    os.chmod(tmp, 0o600)
+    tmp.replace(path)
+    return path
+
+
+_HEX64_RE = re.compile(r"^[0-9A-Fa-f]{64}$")
+
+
+def _is_hex64(v):
+    return isinstance(v, str) and bool(_HEX64_RE.match(v))
+
+
+def validate_batch_record(rec):
+    """The record if it is well-formed, else None (SOL closeout
+    round 3, finding 2). A persisted Batch record is trusted input
+    to settlement, so its shape is validated before ANY use: the
+    required fields (outer hash, bound network, submission range,
+    expected inner hashes) must be present and well-formed, and the
+    expected inner hashes must be 2–4 DISTINCT hashes — the v1
+    inner-count bounds (§2/§4). Anything else — including a file
+    that parses as `{}` — is not a record: callers treat it exactly
+    like a missing record (reconstruct on the bound network, or the
+    hold stays). A record that passed here can never make the
+    verifier check zero inners.
+
+    Round 4 (finding 2): validation must NEVER raise on a malformed
+    record — a corrupt file is a hold-preserving event, not an
+    exception. Every field's TYPE is checked before any membership
+    test or set construction touches it (an unhashable network
+    value reached the `in NETWORKS` test and raised; unhashable
+    inner-hash entries reached a set build and raised). Hash
+    identities compare WITHOUT regard to case: distinctness is
+    judged on the lowercased hashes, so the same hash in two cases
+    is a duplicate."""
+    if not isinstance(rec, dict):
+        return None
+    if not _is_hex64(rec.get("outer_hash")):
+        return None
+    network = rec.get("network")
+    if not isinstance(network, str) or network not in NETWORKS:
+        return None
+    ih = rec.get("inner_hashes")
+    if not isinstance(ih, list) or not 2 <= len(ih) <= 4:
+        return None
+    if any(not _is_hex64(h) for h in ih):
+        return None
+    if len({h.lower() for h in ih}) != len(ih):
+        return None
+    for k in ("submit_ledger", "last_ledger"):
+        if k not in rec:
+            return None
+        v = rec[k]
+        if v is not None and (isinstance(v, bool)
+                              or not isinstance(v, int)):
+            return None
+    acct = rec.get("account")
+    if acct is not None and not isinstance(acct, str):
+        return None
+    return rec
+
+
+def load_batch_record(outer_hash):
+    """The persisted Batch record for an outer hash, or None when
+    the file is missing, unreadable, or NOT WELL-FORMED
+    (validate_batch_record) — a malformed record is a missing
+    record for every settlement purpose. The record's saved outer
+    hash must MATCH the lookup key it was loaded under (round 4,
+    finding 2): a record naming a different outer — swapped or
+    misfiled content — is not a record for this Batch. The match
+    ignores case, like every hash comparison here. Loading never
+    raises: undecodable bytes are a malformed record too."""
+    if not isinstance(outer_hash, str):
+        return None
+    try:
+        rec = json.loads(batch_record_path(outer_hash).read_text())
+    except (OSError, ValueError):
+        return None
+    rec = validate_batch_record(rec)
+    if rec is None:
+        return None
+    if rec["outer_hash"].lower() != outer_hash.lower():
+        return None
+    return rec
+
+
+def reconstruct_batch_record(client, outer_hash, submit_ledger=None,
+                             last_ledger=None, network=None):
+    """Rebuild a missing/unreadable Batch record from the ledger itself
+    (SOL closeout round 2, finding 3): the validated outer record IS
+    the Batch — its committed RawTransactions derive the expected
+    inner hashes exactly as the signer derived them before
+    submission. The submission range comes from the reservation entry
+    (submit_ledger / last_ledger survive on the spend entries and in
+    the audit log). The bound network (round 3, finding 3) is
+    PRESERVED from the reservation stamp / audit data — it is never
+    written as None again: a record without a bound network is
+    unusable for settlement, so when the network genuinely cannot
+    be recovered this returns None and the hold stays unresolved.
+    Also returns None when the outer cannot be fetched as a
+    validated Batch — the hold then stays unresolved; it is never
+    resolved by standalone rules."""
+    from xrpl.models.requests import Tx
+    if network not in NETWORKS:
+        return None
+    try:
+        r = client.request(Tx(transaction=outer_hash))
+    except Exception:  # noqa: BLE001 — node trouble proves nothing
+        return None
+    if not r.is_successful() or not r.result.get("validated"):
+        return None
+    txj = r.result.get("tx_json") or r.result
+    if not isinstance(txj, dict) or txj.get("TransactionType") != "Batch":
+        return None
+    try:
+        inner_hashes = derive_inner_hashes(txj)
+    except Exception:  # noqa: BLE001 — unparseable outer: cannot rebuild
+        return None
+    if not inner_hashes:
+        return None
+    rec = {"outer_hash": outer_hash,
+           "proposal_hash": None,
+           "network": network,
+           "account": txj.get("Account"),
+           "inner_hashes": inner_hashes,
+           "submit_ledger": submit_ledger,
+           "last_ledger": (last_ledger
+                           if last_ledger is not None
+                           else txj.get("LastLedgerSequence")),
+           "created_at": int(time.time()),
+           "reconstructed": True}
+    if validate_batch_record(rec) is None:
+        return None
+    save_batch_record(rec)
+    return rec
+
+
+def charged_fee_drops(record):
+    """The fee ACTUALLY charged by a validated transaction record, in
+    drops: the transaction account's AccountRoot balance decrease in
+    the record's metadata. For a Batch outer that committed no inner
+    (validated outer failure, or outer tesSUCCESS with all inners
+    absent) the outer record's only balance effect on the account is
+    the fee, so the delta is exactly the charged fee. This can be
+    LESS than the record's Fee field — Fee is the SPECIFIED fee, and
+    tecINSUFF_FEE charges only what the account can pay above its
+    reserve — so retention accounting must use this figure, never the
+    specified Fee (SOL Phase 1 closeout, 2026-12-04). Returns the
+    charged fee as a drops string, or None when the metadata does not
+    show the account's balance change."""
+    if not isinstance(record, dict):
+        return None
+    meta = record.get("meta") or {}
+    txj = record.get("tx_json") or record
+    account = txj.get("Account")
+    if not account:
+        return None
+    for node in meta.get("AffectedNodes", []) or []:
+        if not isinstance(node, dict):
+            continue
+        mod = node.get("ModifiedNode") or {}
+        if mod.get("LedgerEntryType") != "AccountRoot":
+            continue
+        final = mod.get("FinalFields") or {}
+        if final.get("Account") != account:
+            continue
+        prev = (mod.get("PreviousFields") or {}).get("Balance")
+        new = final.get("Balance")
+        if prev is None or new is None:
+            return None
+        try:
+            delta = int(prev) - int(new)
+        except (TypeError, ValueError):
+            return None
+        return str(delta) if delta >= 0 else None
+    return None
+
+
+def _record_txj(record):
+    """The transaction dict of a Tx record (API v2 nests it under
+    tx_json; v1 carried it at the top level)."""
+    txj = record.get("tx_json") or record
+    return txj if isinstance(txj, dict) else {}
+
+
+def _account_sequence_effect(record):
+    """(sequence_before, sequence_after) for the record's account from
+    its AccountRoot ModifiedNode, or (None, None) when the metadata
+    does not show it. This is the §5 "sequence effect": ledger
+    evidence, never an assumption."""
+    meta = record.get("meta") or {}
+    account = _record_txj(record).get("Account")
+    for node in meta.get("AffectedNodes", []) or []:
+        if not isinstance(node, dict):
+            continue
+        mod = node.get("ModifiedNode") or {}
+        if mod.get("LedgerEntryType") != "AccountRoot":
+            continue
+        final = mod.get("FinalFields") or {}
+        if account and final.get("Account") != account:
+            continue
+        prev = (mod.get("PreviousFields") or {}).get("Sequence")
+        new = final.get("Sequence")
+        if prev is None or new is None:
+            return (None, None)
+        return (prev, new)
+    return (None, None)
+
+
+def _amount_eq(a, b):
+    """Amount equality across the wire shapes: drops strings compare
+    as integers; IOU dicts compare currency + issuer + value."""
+    if isinstance(a, str) and isinstance(b, str):
+        try:
+            return int(a) == int(b)
+        except ValueError:
+            return a == b
+    if isinstance(a, dict) and isinstance(b, dict):
+        if a.get("currency") != b.get("currency") \
+                or a.get("issuer") != b.get("issuer"):
+            return False
+        try:
+            return Decimal(str(a.get("value"))) \
+                == Decimal(str(b.get("value")))
+        except Exception:  # noqa: BLE001
+            return a.get("value") == b.get("value")
+    return a == b
+
+
+def _amount_decimal(amount):
+    """The numeric value of a wire amount (drops for an XRP string,
+    the value field for an issued-currency dict), or None."""
+    if isinstance(amount, str):
+        try:
+            return Decimal(int(amount))
+        except (TypeError, ValueError):
+            return None
+    if isinstance(amount, dict):
+        try:
+            return Decimal(str(amount.get("value")))
+        except Exception:  # noqa: BLE001
+            return None
+    return None
+
+
+def _account_asset_delta(txj, meta, asset):
+    """The submitting account's ESTABLISHED holding change of one
+    trade side's asset in an inner record: a Decimal (drops for
+    XRP, units for an issued currency), or None when the metadata
+    does not establish it.
+
+    XRP: the account's AccountRoot Balance delta — an inner pays
+    no fee, and a merely-resting offer changes OwnerCount, not
+    Balance, so any Balance movement in this record is the trade.
+
+    Issued currency: the account's RippleState line for that
+    currency + issuer. XRPL records trust lines as RippleState
+    ledger entries whose amount object lives in Balance (SOL
+    closeout round 4, finding 4 — there is no "TrustLine" ledger
+    entry type; the round-3 check read that name and so never saw
+    a real line). The line that carries the asset is matched by
+    the currency and the line's two ENDPOINTS — the LowLimit and
+    HighLimit issuers, one of which is this account and the other
+    the asset's issuer — never by Balance.issuer, which on real
+    records is the neutral ACCOUNT_ONE, not the asset issuer
+    (SOL closeout round 5, finding 4). The Balance is stated from
+    the LOW account's side: the low party's holding is +value,
+    the high party's is −value."""
+    account = txj.get("Account")
+    if not account:
+        return None
+    nodes = meta.get("AffectedNodes", []) or []
+    if isinstance(asset, str):
+        for node in nodes:
+            if not isinstance(node, dict):
+                continue
+            nd = node.get("ModifiedNode")
+            if not isinstance(nd, dict):
+                continue
+            if nd.get("LedgerEntryType") != "AccountRoot":
+                continue
+            final = nd.get("FinalFields") or {}
+            if final.get("Account") != account:
+                continue
+            prev = (nd.get("PreviousFields") or {}).get("Balance")
+            new = final.get("Balance")
+            if prev is None or new is None:
+                return None
+            try:
+                return Decimal(int(new) - int(prev))
+            except (TypeError, ValueError):
+                return None
+        return None
+    if isinstance(asset, dict):
+        currency = asset.get("currency")
+        issuer = asset.get("issuer")
+        total = None
+        for node in nodes:
+            if not isinstance(node, dict):
+                continue
+            for kind in ("ModifiedNode", "CreatedNode",
+                         "DeletedNode"):
+                nd = node.get(kind)
+                if not isinstance(nd, dict):
+                    continue
+                if nd.get("LedgerEntryType") != "RippleState":
+                    continue
+                fields = nd.get("FinalFields") or nd.get("NewFields") \
+                    or {}
+                bal = fields.get("Balance")
+                if not isinstance(bal, dict) \
+                        or bal.get("currency") != currency:
+                    continue
+                low = (fields.get("LowLimit") or {}).get("issuer")
+                high = (fields.get("HighLimit") or {}).get("issuer")
+                # Match the asset by the line's endpoints, not by
+                # Balance.issuer (neutral ACCOUNT_ONE on real
+                # records — SOL closeout round 5, finding 4): one
+                # endpoint must be this account, the other the
+                # asset's issuer.
+                if {low, high} != {account, issuer}:
+                    continue
+                if account == low:
+                    sign = 1
+                elif account == high:
+                    sign = -1
+                else:
+                    continue
+                try:
+                    last = Decimal(str(bal.get("value")))
+                except Exception:  # noqa: BLE001
+                    continue
+                if kind == "CreatedNode":
+                    prev_v, new_v = Decimal(0), sign * last
+                elif kind == "DeletedNode":
+                    # The line is gone; the holding its FinalFields
+                    # balance represented is extinguished.
+                    prev_v, new_v = sign * last, Decimal(0)
+                else:
+                    prev_b = (nd.get("PreviousFields")
+                              or {}).get("Balance")
+                    if not isinstance(prev_b, dict):
+                        continue
+                    try:
+                        prev_v = sign * Decimal(
+                            str(prev_b.get("value")))
+                    except Exception:  # noqa: BLE001
+                        continue
+                    new_v = sign * last
+                total = (total if total is not None else Decimal(0)) \
+                    + (new_v - prev_v)
+        return total
+    return None
+
+
+def _offer_exchange_amounts(txj, meta):
+    """(paid, received): the exchanged amounts an OfferCreate
+    inner's metadata ESTABLISHES, each in its own side's amount
+    shape (a drops string for XRP, an amount dict for an issued
+    currency), or None for a side the metadata does not establish.
+
+    Offer sides (SOL closeout round 5, finding 4 — the round-4
+    mapping had them reversed): the offer CREATOR sells
+    TakerGets and buys TakerPays. paid is therefore the amount of
+    the TakerGets asset that LEFT the account; received is the
+    amount of the TakerPays asset that ARRIVED."""
+    def as_amount(asset, qty):
+        if isinstance(asset, str):
+            return str(int(qty))
+        return {"currency": asset.get("currency"),
+                "issuer": asset.get("issuer"),
+                "value": format(qty, "f")}
+
+    paid = received = None
+    delta = _account_asset_delta(txj, meta, txj.get("TakerGets"))
+    if delta is not None and delta < 0:
+        paid = as_amount(txj.get("TakerGets"), -delta)
+    delta = _account_asset_delta(txj, meta, txj.get("TakerPays"))
+    if delta is not None and delta > 0:
+        received = as_amount(txj.get("TakerPays"), delta)
+    return paid, received
+
+
+def _exchange_is_complete(txj, paid, received):
+    """Whether an established exchange is the COMPLETE fill of
+    this order (SOL closeout round 5, finding 4): completeness is
+    judged on the RECEIVED side against the TakerPays target —
+    the creator buys TakerPays, and a crossing can deliver the
+    full TakerPays while taking LESS than the full TakerGets
+    (the crossing executes at the resting offer's price, which
+    can beat this order's limit), so an offer that received
+    everything it asked for is completely filled even though it
+    paid less than it offered. Paid-side exhaustion is NOT the
+    test (the round-4 either-side rule rested on the reversed
+    side mapping). When the received side does not establish the
+    full target, completeness is NOT decided here — the caller
+    reports the known amounts with completeness unclassified
+    rather than guessing "partial"."""
+    want = _amount_decimal(txj.get("TakerPays"))
+    got = _amount_decimal(received)
+    return want is not None and got is not None and got >= want
+
+
+def _offer_fill_established(txj, meta):
+    """Whether an OfferCreate inner's metadata ESTABLISHES that this
+    order exchanged any value (SOL closeout round 3, finding 4):
+    the submitting account's own balance of either trade asset
+    moved in this inner's record (see _offer_exchange_amounts for
+    the established amounts). Deleted or modified OFFER nodes
+    alone never establish an exchange: they can belong to
+    counterparties, and the ledger deletes expired or unfunded
+    offers during processing without any exchange."""
+    paid, received = _offer_exchange_amounts(txj, meta)
+    return paid is not None or received is not None
+
+
+def _inner_effect(index, record):
+    """A §5 verified-effect line for one committed inner, derived from
+    its validated record (its own tx fields + metadata) — never from
+    the plan. Offer effects follow the amended §5 language: a cancel
+    is "succeeded, no deletion" ONLY when the record shows no offer
+    DeletedNode. A create's outcome is attributed to THIS order
+    only (SOL closeout round 3, finding 4): a resting remainder
+    must be an offer node matching the submitting account AND this
+    inner's sequence; a fill is reported only when the metadata
+    establishes the exchange (_offer_exchange_amounts) — offer
+    nodes belonging to counterparties, and offers deleted as
+    expired/unfunded during processing, prove neither. And a
+    trade with no resting remainder is a COMPLETE fill only when
+    the established RECEIVED amount reaches the full TakerPays
+    target (round 5, finding 4 — the creator sells TakerGets and
+    buys TakerPays); a trade short of that is reported with its
+    established amounts and its completeness left unclassified,
+    never guessed."""
+    txj = _record_txj(record)
+    meta = record.get("meta") or {}
+    itype = txj.get("TransactionType")
+    label = f"inner #{index + 1}"
+    offers_deleted = []
+    own_created = None
+    own_modified = None
+    acct = txj.get("Account")
+    seq = txj.get("Sequence")
+    for node in meta.get("AffectedNodes", []) or []:
+        if not isinstance(node, dict):
+            continue
+        if "DeletedNode" in node:
+            dn = node["DeletedNode"] or {}
+            if dn.get("LedgerEntryType") == "Offer":
+                offers_deleted.append(dn.get("FinalFields") or {})
+        elif "CreatedNode" in node:
+            cn = node["CreatedNode"] or {}
+            if cn.get("LedgerEntryType") == "Offer":
+                fields = cn.get("NewFields") or {}
+                if fields.get("Account") == acct \
+                        and fields.get("Sequence") == seq:
+                    own_created = fields
+        elif "ModifiedNode" in node:
+            mn = node["ModifiedNode"] or {}
+            if mn.get("LedgerEntryType") == "Offer":
+                fields = mn.get("FinalFields") or {}
+                if fields.get("Account") == acct \
+                        and fields.get("Sequence") == seq:
+                    own_modified = fields
+    if itype == "OfferCancel":
+        seq = txj.get("OfferSequence")
+        if offers_deleted:
+            return (f"{label} OfferCancel: offer {seq} cancelled "
+                    f"(offer deleted)")
+        return (f"{label} OfferCancel: succeeded, no deletion "
+                f"(offer {seq} was already gone)")
+    if itype == "OfferCreate":
+        if own_created is not None:
+            pays = own_created.get("TakerPays")
+            gets = own_created.get("TakerGets")
+            if _amount_eq(pays, txj.get("TakerPays")) \
+                    and _amount_eq(gets, txj.get("TakerGets")):
+                return (f"{label} OfferCreate: resting — new offer "
+                        f"seq {own_created.get('Sequence')}, pays "
+                        f"{fmt_amount(pays, True)} / gets "
+                        f"{fmt_amount(gets, True)}")
+            return (f"{label} OfferCreate: partially filled — "
+                    f"resting remainder pays "
+                    f"{fmt_amount(pays, True)} / gets "
+                    f"{fmt_amount(gets, True)}")
+        if own_modified is not None:
+            return (f"{label} OfferCreate: partially filled — "
+                    f"resting remainder pays "
+                    f"{fmt_amount(own_modified.get('TakerPays'), True)}"
+                    f" / gets "
+                    f"{fmt_amount(own_modified.get('TakerGets'), True)}")
+        paid, received = _offer_exchange_amounts(txj, meta)
+        if paid is not None or received is not None:
+            paid_s = fmt_amount(paid, True) if paid is not None \
+                else "not established"
+            received_s = fmt_amount(received, True) \
+                if received is not None else "not established"
+            if _exchange_is_complete(txj, paid, received):
+                return (f"{label} OfferCreate: filled immediately "
+                        f"(no resting offer; the record's balance "
+                        f"evidence establishes the full TakerPays "
+                        f"received — paid {paid_s} / received "
+                        f"{received_s})")
+            # A trade is established but completeness is not
+            # (SOL closeout round 5, finding 4): a trade with no
+            # resting remainder is NOT necessarily a fill — a
+            # partial trade can leave nothing resting (IOC
+            # remainder cancelled, remainder unfunded) — and the
+            # received side has not established the full
+            # TakerPays. Print the known amounts and leave
+            # completeness UNCLASSIFIED; do not guess "partial"
+            # either.
+            return (f"{label} OfferCreate: traded (paid {paid_s} "
+                    f"/ received {received_s}); no resting "
+                    f"remainder — fill completeness unclassified "
+                    f"(the full TakerPays receipt is not "
+                    f"established)")
+        return (f"{label} OfferCreate: committed — offer outcome "
+                f"not established by the metadata (no resting offer "
+                f"for this account/sequence; no balance evidence of "
+                f"a fill)")
+    if itype == "Payment":
+        # API v2 records name the payment amount DeliverMax (the
+        # Amount rename); v1 records carry Amount. Read either.
+        amount = txj.get("Amount")
+        if amount is None:
+            amount = txj.get("DeliverMax")
+        if amount is None or not txj.get("Destination"):
+            return f"{label} Payment: committed"
+        return (f"{label} Payment: committed — "
+                f"{fmt_amount(amount, True)} to "
+                f"{txj['Destination']}")
+    return f"{label} {itype}: committed"
+
+
+def verify_batch_outcome(client, outer_hash, inner_hashes,
+                         submit_ledger=None, last_ledger=None):
+    """The §5 success condition and failure/release taxonomy.
+
+    Returns (status, details) with status one of:
+      "success"      — outer validated tesSUCCESS AND every expected
+                       inner has a validated tesSUCCESS record in the
+                       outer's ledger with ParentBatchID == outer hash.
+      "rollback"     — the outer validated but no inner committed:
+                       either a validated outer failure (fee charged),
+                       or a validated outer tesSUCCESS with proven
+                       absence of ALL inners from that complete ledger.
+      "not_included" — the outer hash is proven absent from the whole
+                       persisted submission range after its
+                       LastLedgerSequence passed (full-hold release).
+      "unresolved"   — anything else: timeout, incomplete history,
+                       wrong parent, mixed evidence. Report only what
+                       the ledger proves; an absent inner record cannot
+                       identify which inner failed.
+    Absence is evidenced ONLY by the retained complete validated
+    ledger or by ledger-scoped lookups reporting searched_all — never
+    by a plain txnNotFound (spec §7.2).
+
+    Evidence strictness (SOL closeout round 2, finding 2): settlement
+    requires (a) the exact VALIDATED ledger with a COMPLETE
+    transaction list — a successful `ledger` RPC response whose
+    validation flag or transaction data is missing/incomplete is NOT
+    complete — or (b) a scoped txnNotFound carrying explicit
+    complete-search evidence. An unsuccessful outer lookup reaches
+    the non-inclusion branch ONLY when it is a genuine txnNotFound;
+    any other error is unresolved. A validated-looking outer response
+    with no TransactionResult is unresolved, never rollback. And
+    "rollback" is returned only when the fee ACTUALLY charged is
+    known from the record's metadata — the supplied Fee field can
+    never establish it (tecINSUFF_FEE) — otherwise the hold stays.
+
+    Round 3 (finding 2): the expected inner set is validated at this
+    boundary (2–4 distinct hashes — see below), and the
+    outer-failure branch settles ONLY a validated `tec` with a
+    known charge; any other validated result code stays unresolved.
+
+    Round 4 (finding 2): the boundary validates entry TYPES before
+    any set construction (a malformed entry preserves the hold
+    instead of raising), and every hash identity — the outer, the
+    expected inners, the complete-ledger list, ParentBatchID —
+    compares without regard to case.
+    """
+    from xrpl.models.requests import Ledger, Tx
+    # Verifier boundary (SOL closeout round 3, finding 2): the
+    # expected inner set must be 2–4 DISTINCT well-formed hashes —
+    # the v1 inner-count bounds. Anything else is UNRESOLVED, never
+    # success: with an empty or degenerate set the checks below
+    # could otherwise "confirm" a Batch over zero inners.
+    # Round 4 (finding 2): every entry's TYPE is validated before
+    # any set construction touches the list (an unhashable entry —
+    # a list, a dict — raised out of the set build instead of
+    # preserving the hold), and hash identities compare without
+    # regard to case: distinctness is judged lowercased, and the
+    # outer hash itself must be a well-formed hash.
+    ihs = list(inner_hashes) if isinstance(inner_hashes, (list, tuple)) \
+        else []
+    details = {"outer_hash": outer_hash,
+               "inner_hashes": ihs, "inners": {}}
+    if not _is_hex64(outer_hash) \
+            or not 2 <= len(ihs) <= 4 \
+            or any(not _is_hex64(h) for h in ihs) \
+            or len({h.lower() for h in ihs}) != len(ihs):
+        details["reason"] = "expected inner set is not 2-4 distinct hashes"
+        return "unresolved", details
+    inner_hashes = ihs
+    outer_l = outer_hash.lower()
+    try:
+        r = client.request(Tx(transaction=outer_hash))
+    except Exception:  # noqa: BLE001 — node trouble proves nothing
+        return "unresolved", details
+    if r.is_successful() and r.result.get("validated"):
+        res = r.result
+        ledger_i = res.get("ledger_index")
+        meta = res.get("meta", {}) or {}
+        tres = meta.get("TransactionResult")
+        if not isinstance(tres, str) or not tres or ledger_i is None:
+            # A missing outer result proves nothing: never rollback.
+            return "unresolved", details
+        # API v2 Tx responses carry the transaction under "tx_json";
+        # v1 carried it at the top level. Read the fee from either.
+        seq_before, seq_after = _account_sequence_effect(res)
+        details.update(outer_ledger=ledger_i, outer_result=tres,
+                       outer_fee=res.get("Fee")
+                       or (res.get("tx_json") or {}).get("Fee"),
+                       outer_fee_charged=charged_fee_drops(res),
+                       sequence_effect={"before": seq_before,
+                                        "after": seq_after})
+        if tres != "tesSUCCESS":
+            # Validated outer failure: settle ONLY a validated `tec`
+            # (the class that validates with a fee charge and no
+            # state change beyond it) with the charged fee known from
+            # the metadata (SOL closeout round 3, finding 2). Any
+            # other validated result code in this branch — and any
+            # tec whose charge is unknown — stays UNRESOLVED: the
+            # supplied Fee cannot establish the charged amount.
+            if not tres.startswith("tec") \
+                    or details["outer_fee_charged"] is None:
+                return "unresolved", details
+            return "rollback", details
+        # The outer record identifies THE ledger for every inner lookup.
+        # Retain its complete transaction list as absence evidence —
+        # COMPLETE means: the response is for the exact ledger, the
+        # ledger is validated, a transaction list is present, and
+        # EVERY entry yields a hash (an unexpanded or truncated list
+        # proves nothing). The outer itself must appear in the list;
+        # a list without it is inconsistent, not complete.
+        ledger_hashes = None
+        try:
+            lr = client.request(Ledger(ledger_index=ledger_i,
+                                       transactions=True, expand=True))
+            if lr.is_successful() and isinstance(lr.result, dict):
+                lres = lr.result
+                led = lres.get("ledger") or {}
+                lidx = lres.get("ledger_index")
+                if lidx is None:
+                    lidx = led.get("ledger_index")
+                complete = bool(lres.get("validated")
+                                or led.get("validated"))
+                txs = led.get("transactions")
+                if (complete and txs is not None
+                        and int(lidx) == int(ledger_i)):
+                    hashes = set()
+                    ok = True
+                    for t in txs:
+                        if isinstance(t, str):
+                            hashes.add(t.lower())
+                        elif isinstance(t, dict):
+                            h = t.get("hash") or (
+                                t.get("tx_json") or {}).get("hash")
+                            if not isinstance(h, str) or not h:
+                                ok = False
+                                break
+                            hashes.add(h.lower())
+                        else:
+                            ok = False
+                            break
+                    if ok and outer_l in hashes:
+                        ledger_hashes = hashes
+        except Exception:  # noqa: BLE001 — fall back to scoped lookups
+            ledger_hashes = None
+        details["complete_ledger_retained"] = ledger_hashes is not None
+        present_good = 0
+        proven_absent = 0
+        effects = []
+        for idx, ih in enumerate(inner_hashes):
+            ev = {"found": False}
+            in_ledger = (ledger_hashes is not None
+                         and ih.lower() in ledger_hashes)
+            rec = None
+            if in_ledger or ledger_hashes is None:
+                try:
+                    ir = client.request(Tx(transaction=ih,
+                                           min_ledger=ledger_i,
+                                           max_ledger=ledger_i))
+                    if ir.is_successful() and ir.result.get("validated"):
+                        rec = ir.result
+                    if (isinstance(ir.result, dict)
+                            and not ir.is_successful()
+                            and ir.result.get("error") == "txnNotFound"):
+                        # Complete-search evidence counts ONLY on a
+                        # genuine scoped txnNotFound (SOL round 2).
+                        ev["searched_all"] = bool(
+                            ir.result.get("searched_all"))
+                except Exception:  # noqa: BLE001
+                    rec = None
+            if rec is not None:
+                im = rec.get("meta", {}) or {}
+                ev.update(found=True, ledger=rec.get("ledger_index"),
+                          result=im.get("TransactionResult"),
+                          parent=im.get("ParentBatchID"))
+                parent = im.get("ParentBatchID")
+                if (rec.get("ledger_index") == ledger_i
+                        and im.get("TransactionResult") == "tesSUCCESS"
+                        and isinstance(parent, str)
+                        and parent.lower() == outer_l):
+                    present_good += 1
+                    effects.append(_inner_effect(idx, rec))
+                else:
+                    # Wrong ledger / wrong parent / failed inner under a
+                    # successful outer: mixed evidence — do not guess.
+                    details["inners"][ih] = ev
+                    return "unresolved", details
+            elif ledger_hashes is not None and not in_ledger:
+                proven_absent += 1  # absent from the complete ledger
+                ev["absence"] = "complete-ledger"
+            elif ev.get("searched_all"):
+                proven_absent += 1
+                ev["absence"] = "searched_all"
+            details["inners"][ih] = ev
+        if present_good == len(inner_hashes):
+            details["offer_effects"] = effects
+            return "success", details
+        if present_good == 0 and proven_absent == len(inner_hashes):
+            # Outer applied, no inner committed — settle ONLY when the
+            # charged fee is known from the metadata (finding 2).
+            if details["outer_fee_charged"] is None:
+                return "unresolved", details
+            return "rollback", details
+        return "unresolved", details
+    if r.is_successful():
+        return "unresolved", details  # seen but not validated
+    # Not successful: ONLY a genuine txnNotFound may proceed to the
+    # non-inclusion proof. Any other lookup error (node trouble,
+    # tooBusy, malformed response) proves nothing — the hold stays.
+    if not (isinstance(r.result, dict)
+            and r.result.get("error") == "txnNotFound"):
+        return "unresolved", details
+    # Outer not found: proven non-inclusion requires (a) the outer's
+    # LastLedgerSequence has passed, AND (b) a complete search of the
+    # persisted submission range — evidenced EITHER by the node's
+    # complete_ledgers covering [submit_ledger, last_ledger], OR by a
+    # ledger-scoped lookup over exactly that range reporting
+    # searched_all (the §7.2 absence standard). A plain txnNotFound
+    # proves nothing. (Some nodes — e.g. the public testnet cluster —
+    # do not publish complete_ledgers at all; the scoped lookup is
+    # the only complete-search evidence they offer.)
+    try:
+        led = client.request(Ledger(ledger_index="validated")).result
+        cur = int(led["ledger_index"])
+        complete = led.get("complete_ledgers", "")
+    except Exception:  # noqa: BLE001
+        return "unresolved", details
+    if last_ledger is None or int(last_ledger) >= cur:
+        return "unresolved", details
+    if SpentTracker._history_covers(complete, submit_ledger,
+                                     last_ledger):
+        details["non_inclusion_range"] = [submit_ledger, last_ledger]
+        details["absence"] = "complete_ledgers"
+        return "not_included", details
+    if submit_ledger is not None:
+        try:
+            sr = client.request(Tx(transaction=outer_hash,
+                                   min_ledger=int(submit_ledger),
+                                   max_ledger=int(last_ledger)))
+            if (not sr.is_successful() and isinstance(sr.result, dict)
+                    and sr.result.get("error") == "txnNotFound"
+                    and sr.result.get("searched_all")):
+                details["non_inclusion_range"] = [submit_ledger,
+                                                  last_ledger]
+                details["absence"] = "searched_all"
+                return "not_included", details
+        except Exception:  # noqa: BLE001
+            pass
+    return "unresolved", details
+
 
 def audit(action, proposal_hash, tx_hash, network, account, result, note="",
           spends=None):
@@ -3873,6 +6186,37 @@ def fetch_xrp_usd_at(when):
         return best_px
     except Exception:  # noqa: BLE001
         return None
+
+def try_make_client(network):
+    """A healthy client for `network`, or None when no node answers.
+
+    The non-exiting twin of make_client: recovery paths (the Batch
+    sweep resolving a hold on its BOUND network, SOL closeout round
+    3, finding 3) must be able to fail soft — an unconstructable
+    client means the hold stays unresolved, never a process exit and
+    never a fallback to another network's client."""
+    import asyncio
+    import time as _time
+    from xrpl.clients import JsonRpcClient
+    from xrpl.models.requests import ServerInfo
+
+    def _request(self, request):
+        return asyncio.run(self._request_impl(request, timeout=30.0))
+
+    if network not in NETWORKS:
+        return None
+    for url in NETWORKS[network]:
+        c = JsonRpcClient(url)
+        c.request = _request.__get__(c, JsonRpcClient)
+        for attempt in range(3):
+            try:
+                if c.request(ServerInfo()).is_successful():
+                    return c
+                break
+            except Exception:  # noqa: BLE001
+                _time.sleep(1 + attempt)
+    return None
+
 
 def make_client(network):
     import asyncio

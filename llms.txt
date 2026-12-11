@@ -39,6 +39,12 @@ HOL Guard profile: https://hol.org/guard/extensions/command.xrpl-muse-skill
    operator's terminal puts that seed in the transcript.
 4. Network reads fail open (clear "unavailable", never fabricated data);
    external data is always attributed, never presented as ledger truth.
+5. Manual changes to the payment destination allowlist happen only
+   through its own two-step ceremony: `xrpl-trade allowlist add|remove` records ONE
+   pending change under a change hash (writes nothing); a human-run
+   `xrpl-trade allowlist approve --hash <full hash>` applies exactly
+   that change. No flag, env var, or config key bypasses it.
+   `allowlist list` / `allowlist cancel` are the housekeeping steps.
 
 ## Quick commands (all keyless reads)
 

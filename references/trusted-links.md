@@ -136,6 +136,11 @@ opening the official site, never by guessing.
 - XRPL.org (docs): https://xrpl.org — ✅ opened directly 2026-09-30
 - This skill (share repo): https://github.com/terramike/xrpl-muse-skill — ✅
   in SKILL.md
+- HOL Guard extension profile (this skill):
+  https://hol.org/guard/extensions/command.xrpl-muse-skill — ✅ live since
+  2026-10-26 (linked from README.md, SKILL.md, SECURITY.md, llms.txt). As
+  HOL itself states, a maintainer profile is not a security certification
+  or an official upstream endorsement.
 
 ### Marketplaces & data
 
