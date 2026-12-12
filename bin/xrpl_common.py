@@ -204,6 +204,14 @@ def allowlist_pending_dir():
     return XRPL_DIR / "allowlist-pending"
 
 
+def pairs_pending_dir():
+    return XRPL_DIR / "pairs-pending"
+
+
+def pairs_commit_path():
+    return XRPL_DIR / "pairs-commit.json"
+
+
 @contextlib.contextmanager
 def policy_lock():
     """Exclusive flock on ~/.xrpl/policy.lock (SpentTracker pattern)."""
@@ -271,14 +279,21 @@ POLICY_VERSION = 4
 # Envelope v4 (P1-1 approval binding): adds the bound signing profile name
 # and the sha256 of the exact policy file the human reviewed against.
 # v3 and older proposals are REJECTED — regenerate them.
-ENVELOPE_FORMAT = "xrpl-proposal/4"
+# Envelope v5 (pairs ceremony, spec v0.7 §9.2): adds the bound
+# approved-pairs state — approved_sha256 (or the §9.3 missing-state
+# marker), pairs_revision, pairs_epoch — so ANY change to
+# approved.json between propose and sign invalidates the proposal.
+# v4 proposals are REJECTED with a rebuild instruction.
+ENVELOPE_FORMAT = "xrpl-proposal/5"
 # Fields covered by the proposal hash. Everything safety-critical lives here.
 # Notably: network, creation time, policy version, the bound profile, the
-# policy digest, and the canonical binary transaction. Summaries are NOT
-# stored and NOT trusted — the signer derives them from the transaction.
+# policy digest, the bound pairs state, and the canonical binary
+# transaction. Summaries are NOT stored and NOT trusted — the signer
+# derives them from the transaction.
 ENVELOPE_HASH_KEYS = ("format", "network", "account", "action",
                       "created_at", "policy_version", "profile",
-                      "policy_sha256", "tx_binary")
+                      "policy_sha256", "approved_sha256", "pairs_revision",
+                      "pairs_epoch", "tx_binary")
 # Rolling spend window, seconds.
 ROLLING_WINDOW = 86400
 # Max allowed clock skew for proposal created_at (seconds in the future).
@@ -336,6 +351,137 @@ def display_currency(code: str) -> str:
     return code
 
 
+class PairsError(Exception):
+    """An approved-pairs problem: invalid pairs state, an invalid commit
+    record, or a currency the pairs rules refuse. Callers decide how to
+    surface it (the ceremony returns it as lines; the proposer/signer
+    paths turn it into a refusal)."""
+
+
+def pair_currency_value(code) -> str:
+    """The ONE conversion from a pair currency input/stored form to the
+    value placed in an IssuedCurrencyAmount (pairs spec v0.7 §6.1):
+
+    1. A 40-character hexadecimal string passes through, normalized to
+       uppercase (currency_code() cannot do this — it re-encodes and
+       fails on an already-encoded value).
+    2. A standard code — exactly 3 ASCII alphanumeric characters, not
+       XRP — passes through AS ENTERED, case preserved.
+    3. Any other plain alias (<= 20 ASCII bytes) converts via
+       currency_code()'s hex160 encoding.
+    "XRP" itself passes through as the native marker. Raises PairsError
+    on anything unusable. xrpl-py REJECTS a plain alias as a currency
+    value and ACCEPTS its encoded form, which is why this exists."""
+    if not isinstance(code, str) or not code:
+        raise PairsError(f"invalid currency code {code!r}")
+    if code == "XRP":
+        return "XRP"
+    if len(code) == 40 and all(c in "0123456789abcdefABCDEF"
+                               for c in code):
+        return code.upper()
+    if len(code) == 3 and code.isascii() and code.isalnum():
+        return code
+    try:
+        raw = code.encode("ascii")
+    except UnicodeEncodeError:
+        raise PairsError(f"currency code {code!r} is not ASCII")
+    if len(raw) > 20:
+        raise PairsError(f"currency code too long: {code!r}")
+    return currency_code(code)
+
+
+def currency_wire_bytes(value) -> str:
+    """The 20 currency bytes (uppercase hex) the pinned xrpl-py
+    serializer produces for a converted currency value — the WIRE
+    identity of a currency (pairs spec §6.1). Standard USD, standard
+    usd, and a nonstandard code displaying as USD are three DISTINCT
+    values here. Native XRP has no issued-currency wire form."""
+    v = pair_currency_value(value)
+    if v == "XRP":
+        raise PairsError("XRP has no issued-currency wire form")
+    from xrpl.core.binarycodec.types.currency import Currency
+    return Currency.from_value(v).to_hex().upper()
+
+
+def entry_wire_asset(currency, issuer):
+    """Wire identity of a stored pair side: (wire-hex, issuer), or
+    ("XRP", None) for the native asset."""
+    if currency == "XRP":
+        return ("XRP", None)
+    return (currency_wire_bytes(currency), issuer)
+
+
+def amount_wire_asset(amount):
+    """Wire identity of a TRANSACTION amount (fix round 1, SOL finding
+    1): the SDK's wire conversion applied DIRECTLY to the currency
+    value as it appears in the transaction — never the operator alias
+    converter. pair_currency_value() is the conversion for OPERATOR
+    inputs and STORED pair entries; a transaction amount is already in
+    serialized value form (a standard code or a 40-hex code), and
+    routing it through the alias converter misidentifies it: a
+    standard code containing permitted punctuation (e.g. U$D) would be
+    hex160-encoded by the alias path, producing a different wire
+    identity from the one the signed transaction actually carries.
+    Native XRP is determined by the amount TYPE (a drops string),
+    never by a currency string. Raises the codec's exception on a
+    currency value the serializer itself cannot encode — such a
+    transaction can never serialize, so every caller is on a path
+    where the transaction was already required to encode."""
+    if isinstance(amount, str):
+        return ("XRP", None)
+    from xrpl.core.binarycodec.types.currency import Currency
+    return (Currency.from_value(amount["currency"]).to_hex().upper(),
+            amount.get("issuer"))
+
+
+def wire_currency_form(wire_hex):
+    """(display_form, is_standard) for a WIRE currency (20 bytes as
+    uppercase hex), classified by the pinned codec itself: the wire
+    value is in standard form when the codec reads an ISO code out of
+    it AND re-encoding that code reproduces the exact bytes (a code
+    sitting in bytes 12-14 amid nonzero reserved bytes is NOT the
+    standard encoding of that code). A standard asset displays as its
+    code; a nonstandard one displays per display_currency() — the
+    decoded name, or the raw hex text for opaque codes."""
+    from xrpl.core.binarycodec.types.currency import Currency
+    cur = Currency(bytes.fromhex(wire_hex))
+    json_form = cur.to_json()
+    if json_form != wire_hex and \
+            Currency.from_value(json_form).to_hex().upper() == wire_hex:
+        return json_form, True
+    return display_currency(wire_hex), False
+
+
+def wire_asset_refusal(asset):
+    """D9's three-character display refusal, enforced at the signer
+    (fix round 1, SOL finding 1): a NONSTANDARD wire asset whose
+    display form is exactly 3 characters presents as a standard code
+    it is not — the signer's spend keys and trade preview are
+    display-derived, so it would share a cap and a rendering with the
+    real standard code. Refused however the asset was entered:
+    explicit hex, or a plain alias the builder hex-encoded (a stored
+    "U$D" entry's builder form is exactly such an asset). Returns a
+    denial string, or None."""
+    wire_hex, _issuer = asset
+    if wire_hex == "XRP":
+        return None
+    display, standard = wire_currency_form(wire_hex)
+    if not standard and len(display) == 3:
+        return (f"asset displaying as {display!r} is a nonstandard "
+                f"currency code presented as a standard code — "
+                f"display-colliding currencies are refused at "
+                f"signing (D9)")
+    return None
+
+
+def pair_display_form(code) -> str:
+    """The display label the spend key and the trade preview derive
+    from a pair currency (SOL verdict 6): display_currency() of the
+    builder's serialized currency — so the plain alias Schmeckles
+    projects to SCHMECKLES, exactly as asset_key() renders it."""
+    return display_currency(pair_currency_value(code))
+
+
 # Terminal-injection guard for the approval ceremony.
 #
 # NFT URIs, 160-bit currency codes, and other ledger/proposal fields are
@@ -377,9 +523,52 @@ def load_approved():
         return {}
 
 
-def approved_token_set():
+def _pair_entries_wire(pairs):
+    """Yield (key, wire_asset_a, wire_asset_b) for each well-formed
+    stored pair entry, over WIRE identity (pairs spec §6.1). Malformed
+    entries are skipped: they can match no transaction asset, and the
+    tolerant listing path is where they are reported."""
+    for key, p in (pairs or {}).items():
+        if not isinstance(p, dict):
+            continue
+        base, quote = p.get("base"), p.get("quote")
+        if not isinstance(base, str) or not isinstance(quote, str):
+            continue
+        try:
+            a = entry_wire_asset(base, p.get("base_issuer"))
+            b = entry_wire_asset(quote, p.get("quote_issuer"))
+        except PairsError:
+            continue
+        yield key, a, b
+
+
+def approved_token_set_from(pairs):
+    """Wire-identity token set from a pairs mapping (snapshot path)."""
+    toks = {("XRP", None)}
+    for _key, a, b in _pair_entries_wire(pairs):
+        toks.add(a)
+        toks.add(b)
+    return toks
+
+
+def approved_pair_set_from(pairs):
+    """Wire-identity exact-pair set from a pairs mapping (snapshot path)."""
+    out = set()
+    for _key, a, b in _pair_entries_wire(pairs):
+        if a != b:
+            out.add(frozenset((a, b)))
+    return out
+
+
+def approved_token_set(snapshot=None):
     """Set of (CURRENCY, issuer) allowed by the allowlist. XRP always allowed.
-    Used for single-asset actions (TrustSet, Payment)."""
+    Used for single-asset actions (TrustSet, Payment).
+
+    With a snapshot (pairs spec §9.1 — every proposer/signer invocation
+    passes its one snapshot), assets are WIRE identities; without one,
+    the legacy display-normalized view over load_approved()."""
+    if snapshot is not None:
+        return approved_token_set_from(snapshot["pairs"])
     toks = {("XRP", None)}
     for p in load_approved().values():
         toks.add(norm_token(p["base"], p.get("base_issuer")))
@@ -387,10 +576,15 @@ def approved_token_set():
     return toks
 
 
-def approved_pair_set():
+def approved_pair_set(snapshot=None):
     """Set of frozenset({asset_a, asset_b}) — the EXACT pairs approved.
     An offer's two assets must match one approved pair exactly; a union of
-    tokens is NOT enough (blocks unlisted token/token offers)."""
+    tokens is NOT enough (blocks unlisted token/token offers).
+
+    With a snapshot, assets are WIRE identities (pairs spec §9.1);
+    without one, the legacy display-normalized view."""
+    if snapshot is not None:
+        return approved_pair_set_from(snapshot["pairs"])
     pairs = set()
     for p in load_approved().values():
         a = norm_token(p["base"], p.get("base_issuer"))
@@ -400,8 +594,31 @@ def approved_pair_set():
     return pairs
 
 
-def resolve_pair(args):
-    """Return (base, base_issuer, quote, quote_issuer)."""
+def _native_marker(value):
+    """Normalize a stored currency to the native marker when it names
+    XRP (a 160-bit code displaying as XRP is stored as hex, never as
+    the string, so this cannot confuse the two)."""
+    if isinstance(value, str) and value.upper() == "XRP":
+        return "XRP"
+    return value
+
+
+def resolve_pair(args, snapshot=None):
+    """Return (base, base_issuer, quote, quote_issuer).
+
+    With a snapshot (pairs spec §9.1), a --pair lookup reads the
+    snapshot and returns the STORED forms verbatim (no uppercasing —
+    wire identity is case-sensitive); without one, the legacy
+    load_approved() + uppercase behavior is unchanged."""
+    if snapshot is not None and getattr(args, "pair", None):
+        name = args.pair.upper()
+        pairs = snapshot["pairs"]
+        if name not in pairs:
+            known = ", ".join(sorted(pairs)) or "none"
+            sys.exit(f"unknown pair {name!r}. Approved: {known} (see {APPROVED_PATH})")
+        p = pairs[name]
+        return (_native_marker(p["base"]), p.get("base_issuer"),
+                _native_marker(p["quote"]), p.get("quote_issuer"))
     if getattr(args, "pair", None):
         name = args.pair.upper()
         pairs = load_approved()
@@ -434,14 +651,26 @@ def ripple_time_from_now(seconds: int) -> int:
 
 
 def save_proposal(tx_dict, network, account, action, profile=None,
-                policy_sha256=None):
+                policy_sha256=None, snapshot=None):
     """Build a hash-bound proposal envelope and save it. Returns (hash, path).
 
     The hash covers the envelope core (format, network, account, action,
-    created_at, policy version, BOUND PROFILE, POLICY DIGEST, tx_binary).
-    No summary or price metadata is
+    created_at, policy version, BOUND PROFILE, POLICY DIGEST, BOUND
+    PAIRS STATE, tx_binary). No summary or price metadata is
     stored — the signer derives everything from the transaction.
+
+    The pairs binding (pairs spec §9.2) is uniform: EVERY proposal —
+    XRP-only payments and cancels included — binds the approved-pairs
+    snapshot it was built against, so creating, editing, or deleting
+    approved.json afterwards invalidates it. Callers that resolved
+    pairs pass their one snapshot (§9.1); otherwise a snapshot is
+    loaded here, at save time.
     """
+    if snapshot is None:
+        try:
+            snapshot = load_approved_snapshot()
+        except PairsError as e:
+            sys.exit(str(e))
     PROPOSALS_DIR.mkdir(parents=True, exist_ok=True)
     envelope = {
         "format": ENVELOPE_FORMAT,
@@ -452,6 +681,9 @@ def save_proposal(tx_dict, network, account, action, profile=None,
         "policy_version": POLICY_VERSION,
         "profile": profile,
         "policy_sha256": policy_sha256,
+        "approved_sha256": snapshot["sha256"],
+        "pairs_revision": snapshot["revision"],
+        "pairs_epoch": snapshot["epoch"],
         "tx": tx_dict,
         "tx_binary": tx_binary(tx_dict),
     }
@@ -471,6 +703,13 @@ def verify_proposal(prop: dict, path) -> dict:
     else in the file is untrusted.
     """
     if prop.get("format") != ENVELOPE_FORMAT:
+        if prop.get("format") == "xrpl-proposal/4":
+            # Pairs spec §9.2: format-4 envelopes do not bind the
+            # approved-pairs state, so they can never be admitted.
+            raise ProposalError(
+                "proposal format xrpl-proposal/4 does not bind the "
+                "approved-pairs state — rebuild this proposal with the "
+                "current xrpl-trade")
         raise ProposalError(
             f"unsupported proposal format {prop.get('format')!r} — rebuild "
             f"with xrpl-trade v{__version__} (old proposals are invalid)")
@@ -501,7 +740,7 @@ def verify_proposal(prop: dict, path) -> dict:
     return tx
 
 
-def verify_envelope_invariants(prop: dict, tx: dict):
+def verify_envelope_invariants(prop: dict, tx: dict, snapshot=None):
     """Defense-in-depth checks on the envelope beyond the hash.
 
     Raises ProposalError when the envelope is internally inconsistent:
@@ -539,24 +778,44 @@ def verify_envelope_invariants(prop: dict, tx: dict):
             "proposal created_at is unreasonably far in the future — refusing")
     if ttype == "OfferCreate" and action in ("buy", "sell"):        # orientation: buy <=> TakerPays is BASE (creator buys base, sells quote); sell <=> TakerPays is QUOTE (creator buys quote, sells base)
         pays, gets = tx.get("TakerPays"), tx.get("TakerGets")
-        pay_tok = norm_token(pays["currency"] if isinstance(pays, dict) else "XRP",
-                             pays.get("issuer") if isinstance(pays, dict) else None)
-        get_tok = norm_token(gets["currency"] if isinstance(gets, dict) else "XRP",
-                             gets.get("issuer") if isinstance(gets, dict) else None)
-        for p in load_approved().values():
-            base = norm_token(p["base"], p.get("base_issuer"))
-            quote = norm_token(p["quote"], p.get("quote_issuer"))
-            if base != quote and {base, quote} == {pay_tok, get_tok}:
-                want_buy = (pay_tok == base and get_tok == quote)
-                if action == "buy" and not want_buy:
-                    raise ProposalError(
-                        f"envelope says 'buy' but TakerPays is QUOTE "
-                        f"({quote[0]}) — orientation mismatch, refusing")
-                if action == "sell" and want_buy:
-                    raise ProposalError(
-                        f"envelope says 'sell' but TakerPays is BASE "
-                        f"({base[0]}) — orientation mismatch, refusing")
-                break
+        if snapshot is not None:
+            # Pairs spec §9.1: orientation reads the invocation's one
+            # snapshot, over WIRE identity.
+            pay_w = amount_wire_asset(pays)
+            get_w = amount_wire_asset(gets)
+            for _key, base, quote in _pair_entries_wire(snapshot["pairs"]):
+                if base != quote and {base, quote} == {pay_w, get_w}:
+                    want_buy = (pay_w == base and get_w == quote)
+                    if action == "buy" and not want_buy:
+                        raise ProposalError(
+                            f"envelope says 'buy' but TakerPays is QUOTE "
+                            f"({pair_display_form(quote[0]) if quote[0] != 'XRP' else 'XRP'}) "
+                            f"— orientation mismatch, refusing")
+                    if action == "sell" and want_buy:
+                        raise ProposalError(
+                            f"envelope says 'sell' but TakerPays is BASE "
+                            f"({pair_display_form(base[0]) if base[0] != 'XRP' else 'XRP'}) "
+                            f"— orientation mismatch, refusing")
+                    break
+        else:
+            pay_tok = norm_token(pays["currency"] if isinstance(pays, dict) else "XRP",
+                                 pays.get("issuer") if isinstance(pays, dict) else None)
+            get_tok = norm_token(gets["currency"] if isinstance(gets, dict) else "XRP",
+                                 gets.get("issuer") if isinstance(gets, dict) else None)
+            for p in load_approved().values():
+                base = norm_token(p["base"], p.get("base_issuer"))
+                quote = norm_token(p["quote"], p.get("quote_issuer"))
+                if base != quote and {base, quote} == {pay_tok, get_tok}:
+                    want_buy = (pay_tok == base and get_tok == quote)
+                    if action == "buy" and not want_buy:
+                        raise ProposalError(
+                            f"envelope says 'buy' but TakerPays is QUOTE "
+                            f"({quote[0]}) — orientation mismatch, refusing")
+                    if action == "sell" and want_buy:
+                        raise ProposalError(
+                            f"envelope says 'sell' but TakerPays is BASE "
+                            f"({base[0]}) — orientation mismatch, refusing")
+                    break
     if ttype == "NFTokenCreateOffer" and action in ("nft-list", "nft-send",
                                                     "nft-bid"):
         # orientation: nft-list <=> pure SELL offer (tfSellNFToken, no
@@ -3570,6 +3829,1223 @@ def allowlist_list():
     return 0, lines
 
 
+# ---------- the pairs change ceremony (pairs spec v0.7) ----------
+# `xrpl-trade pairs add/remove` never writes approved.json. They
+# validate, render the exact diff, and record ONE pending change under
+# ~/.xrpl/pairs-pending/<change-hash>.json. `pairs approve --hash
+# <full hash>` applies it as a two-phase commit (§9.3) under the shared
+# policy lock: pending commit record -> approved.json replace ->
+# finalized commit record (THE durable commit point) -> audit append.
+# There is NO bypass: no flag, environment variable, or config key
+# records or applies a change without the two steps. The engine
+# functions below return (exit_code, [lines]) and print nothing;
+# xrpl-trade's cmd_pairs prints the lines and exits with the code.
+
+PAIRS_PENDING_TTL_SECONDS = 3600
+PAIRS_RECORD_VERSION = 1
+PAIRS_COMMIT_SCHEMA = 1
+# The missing-file binding (§9.3): a domain-separated constant, never
+# the digest of any file content, so creating or deleting
+# approved.json always changes the binding.
+PAIRS_MISSING_SHA256 = hashlib.sha256(
+    b"xrpl-muse-skill/pairs-missing/v1").hexdigest()
+_PAIRS_PENDING_KEYS = {"schema", "op", "stored_key", "entry", "label",
+                       "base_approved_sha256", "base_pairs_revision",
+                       "base_pairs_epoch", "created_at", "expires_at",
+                       "proposal_id"}
+# Audit event actions that record an audited committed pairs state —
+# the only events §7's baseline selection may use.
+PAIRS_STATE_BEARING_ACTIONS = ("pairs_applied", "pairs_genesis",
+                               "pairs_recovery")
+PAIRS_DIVERGENCE_NOTE = (
+    "NOTE: the committed pairs state differs from the last "
+    "ceremony-audited state. Cause not determined — an out-of-band "
+    "edit and an interrupted audit append produce the same evidence.")
+PAIRS_NO_BASELINE_LINE = \
+    "No ceremony audit baseline recorded for approved.json."
+PAIRS_RECORD_DIVERGENCE_NOTE = (
+    "NOTE: approved.json does not match the pairs commit record; "
+    "signing is refused until the state is reconciled.")
+
+
+def _fsync_dir(path):
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _durable_write_bytes(path, data: bytes) -> str:
+    """The durable-write contract (pairs spec §9.3): temp file in the
+    same directory, created OWNER-ONLY (0600) before the first write
+    (fix round 1, SOL finding 3 — the temp file holds signer-trusted
+    state and must never exist at a wider mode, even briefly), fsync
+    the file, atomic rename, fsync the DIRECTORY. Returns the
+    SHA-256 of the bytes written."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    fd = None
+    for attempt in (1, 2):
+        try:
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                         0o600)
+            break
+        except FileExistsError:
+            if attempt == 2:
+                raise
+            # A temp left behind by a crashed write. Every writer of
+            # these files holds the shared policy lock, so no live
+            # writer can own it: clear it and retry the exclusive
+            # create once.
+            tmp.unlink(missing_ok=True)
+    with os.fdopen(fd, "wb") as f:
+        f.write(data)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+    _fsync_dir(path.parent)
+    return hashlib.sha256(data).hexdigest()
+
+
+def _durable_write_json(path, obj) -> str:
+    data = (json.dumps(obj, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    return _durable_write_bytes(path, data)
+
+
+def _approved_bytes(doc) -> bytes:
+    """The canonical serialization for an approved.json write."""
+    return (json.dumps(doc, indent=2, sort_keys=True) + "\n").encode("utf-8")
+
+
+def _reject_duplicate_keys(pairs_list):
+    """object_pairs_hook: duplicate JSON keys anywhere are a hard
+    error on the pairs paths — reserialization must never silently
+    discard an entry."""
+    obj = {}
+    for k, v in pairs_list:
+        if k in obj:
+            raise ValueError(f"duplicate JSON key {k!r}")
+        obj[k] = v
+    return obj
+
+
+def _valid_revision_value(rev) -> bool:
+    return isinstance(rev, int) and not isinstance(rev, bool) and rev >= 0
+
+
+def _read_approved_strict():
+    """Read approved.json under the strict contract (§5/§9.1).
+
+    Returns (state, doc, digest, revision): state is "missing" (doc
+    None, digest the §9.3 missing-state marker, revision 0) or
+    "present". Raises PairsError on ANY invalid or unreadable input —
+    invalid UTF-8, malformed JSON, duplicate keys, a non-object top
+    level, a non-object pairs value, or an invalid pairs_revision."""
+    if not APPROVED_PATH.exists():
+        return "missing", None, PAIRS_MISSING_SHA256, 0
+    try:
+        raw = APPROVED_PATH.read_bytes()
+    except OSError as e:
+        raise PairsError(
+            f"approved.json cannot be read ({e}) — refusing")
+    digest = hashlib.sha256(raw).hexdigest()
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        raise PairsError("approved.json is not valid UTF-8 — refusing")
+    try:
+        doc = json.loads(text, object_pairs_hook=_reject_duplicate_keys)
+    except ValueError as e:
+        raise PairsError(f"approved.json is not valid JSON ({e}) — refusing")
+    if not isinstance(doc, dict):
+        raise PairsError(
+            "approved.json top level is not a JSON object — refusing")
+    if not isinstance(doc.get("pairs", {}), dict):
+        raise PairsError(
+            "approved.json 'pairs' is not a JSON object — refusing")
+    rev = doc.get("pairs_revision", 0)
+    if not _valid_revision_value(rev):
+        raise PairsError(
+            f"approved.json pairs_revision {rev!r} is not a "
+            f"non-negative integer — refusing")
+    return "present", doc, digest, rev
+
+
+def _read_approved_tolerant():
+    """The diagnostic reader (§9.1): NEVER raises. Returns (state,
+    pairs, digest, revision, anomalies) where state is "missing",
+    "present", or "invalid"; pairs is the readable pairs mapping (or
+    None when nothing readable exists); anomalies names the damage.
+    Its output feeds display only — never a proposal or a signature."""
+    anomalies = []
+    if not APPROVED_PATH.exists():
+        return "missing", {}, PAIRS_MISSING_SHA256, 0, anomalies
+    try:
+        raw = APPROVED_PATH.read_bytes()
+    except OSError as e:
+        return "invalid", None, None, None, [f"approved.json cannot be "
+                                              f"read ({e})"]
+    digest = hashlib.sha256(raw).hexdigest()
+    try:
+        _state, doc, _d, rev = _read_approved_strict()
+        return "present", doc.get("pairs", {}), digest, rev, anomalies
+    except PairsError as e:
+        anomalies.append(str(e))
+    try:
+        doc = json.loads(raw.decode("utf-8", errors="replace"))
+    except ValueError:
+        return "invalid", None, digest, None, anomalies
+    if not isinstance(doc, dict) or not isinstance(doc.get("pairs"), dict):
+        return "invalid", None, digest, None, anomalies
+    rev = doc.get("pairs_revision")
+    if not _valid_revision_value(rev):
+        rev = None
+    return "present", doc["pairs"], digest, rev, anomalies
+
+
+def _validate_pairs_commit_record(rec):
+    """Returns a problem string, or None."""
+    if not isinstance(rec, dict):
+        return "record is not a JSON object"
+    if rec.get("schema") != PAIRS_COMMIT_SCHEMA:
+        return f"unsupported commit record schema {rec.get('schema')!r}"
+    if rec.get("status") not in ("committed", "pending"):
+        return f"unknown commit record status {rec.get('status')!r}"
+    for field in ("digest",):
+        v = rec.get(field)
+        if not (isinstance(v, str) and len(v) == 64
+                and all(c in "0123456789abcdef" for c in v)):
+            return f"commit record {field} is not a full sha256 digest"
+    for field in ("revision", "epoch"):
+        if not _valid_revision_value(rec.get(field)):
+            return f"commit record {field} is not a non-negative integer"
+    pend = rec.get("pending")
+    if rec["status"] == "committed" and pend is not None:
+        return "a committed record must not carry a pending state"
+    if rec["status"] == "pending":
+        if not isinstance(pend, dict):
+            return "a pending record must carry the pending state"
+        if not (isinstance(pend.get("digest"), str)
+                and len(pend["digest"]) == 64
+                and all(c in "0123456789abcdef" for c in pend["digest"])):
+            return "pending digest is not a full sha256 digest"
+        for field in ("revision", "epoch"):
+            if not _valid_revision_value(pend.get(field)):
+                return f"pending {field} is not a non-negative integer"
+        # Fix round 1 (SOL finding 2, P1): a pending record is the
+        # NEXT generation of the committed state, by construction —
+        # the two-phase apply writes pending revision/epoch as
+        # committed + 1, and recovery publishes the pending epoch.
+        # Anything else (a stale, replayed, or skipped generation) is
+        # not a well-formed successor and is refused here, so
+        # recovery can never publish an epoch as written from a
+        # record that did not come from a real interrupted apply.
+        if pend["revision"] != rec["revision"] + 1:
+            return ("pending revision is not the committed revision "
+                    "plus one — not a valid successor generation")
+        if pend["epoch"] != rec["epoch"] + 1:
+            return ("pending epoch is not the committed epoch plus "
+                    "one — not a valid successor generation")
+    return None
+
+
+def _read_pairs_commit():
+    """The pairs commit record, or None when it does not exist.
+    Raises PairsError when it exists but is invalid — an invalid
+    record is NEVER silently regenerated (§9.3 genesis)."""
+    p = pairs_commit_path()
+    if not p.exists():
+        return None
+    try:
+        raw = p.read_bytes()
+    except OSError as e:
+        raise PairsError(f"pairs commit record cannot be read ({e}) "
+                         f"— refusing")
+    try:
+        rec = json.loads(raw.decode("utf-8"),
+                         object_pairs_hook=_reject_duplicate_keys)
+    except (ValueError, UnicodeDecodeError) as e:
+        raise PairsError(f"pairs commit record is not valid JSON "
+                         f"({e}) — refusing")
+    prob = _validate_pairs_commit_record(rec)
+    if prob:
+        raise PairsError(f"pairs commit record is invalid ({prob}) "
+                         f"— refusing")
+    return rec
+
+
+def _write_pairs_commit(record):
+    _durable_write_json(pairs_commit_path(), record)
+
+
+def _pairs_genesis(state, digest, revision):
+    """Create the commit record from live state (§9.3 genesis).
+    The CALLER holds the policy lock (or is creating it under one)."""
+    record = {"schema": PAIRS_COMMIT_SCHEMA, "status": "committed",
+              "digest": digest, "revision": revision, "epoch": 0,
+              "pending": None}
+    _write_pairs_commit(record)
+    audit("pairs_genesis", None, None, "local", "-", "genesis",
+          note=f"state={state} after_digest={digest} "
+               f"after_revision={revision} after_epoch=0",
+          pairs_after={"digest": digest, "revision": revision,
+                       "epoch": 0})
+    return record
+
+
+def _snapshot_from(state, doc, digest, revision, record):
+    pairs = {}
+    if doc is not None:
+        pairs = doc.get("pairs", {}) or {}
+    return {"pairs": pairs, "state": state, "sha256": digest,
+            "revision": revision, "epoch": record["epoch"],
+            "record": record, "doc": doc}
+
+
+def _load_snapshot_locked():
+    """Snapshot load for a caller already holding the policy lock."""
+    state, doc, digest, revision = _read_approved_strict()
+    record = _read_pairs_commit()
+    if record is None:
+        record = _pairs_genesis(state, digest, revision)
+    return _snapshot_from(state, doc, digest, revision, record)
+
+
+def pairs_for_read():
+    """The pairs mapping for READ-ONLY lookups (quote / plan-trade —
+    fix round 1, SOL finding 5): the TOLERANT diagnostic reader's
+    view. Never writes (a missing commit record must not trigger a
+    genesis on a read path) and never refuses on a damaged file;
+    returns {} when nothing readable exists. Its output feeds a
+    book read only — never a proposal or a signature."""
+    _state, pairs, _digest, _revision, _anomalies = \
+        _read_approved_tolerant()
+    return pairs or {}
+
+
+def load_approved_snapshot():
+    """Read approved.json ONCE, strictly, with the commit record
+    (§9.1/§9.3). Returns the snapshot dict {pairs, state, sha256,
+    revision, epoch, record, doc}. Raises PairsError on invalid or
+    unreadable input. On a pre-ceremony install the first load
+    creates the commit record (genesis) under the policy lock."""
+    state, doc, digest, revision = _read_approved_strict()
+    record = _read_pairs_commit()
+    if record is not None:
+        return _snapshot_from(state, doc, digest, revision, record)
+    with policy_lock():
+        return _load_snapshot_locked()
+
+
+def pairs_admission(prop):
+    """The signer admission invariant (§9.3), evaluated under the
+    shared lock: (a) the commit record is committed; (b) the live
+    snapshot matches the record; (c) the proposal's bound pairs state
+    equals the record. Returns (snapshot, problems) — problems empty
+    means admitted. Raises PairsError on invalid state files."""
+    with policy_lock():
+        snap = _load_snapshot_locked()
+        record = snap["record"]
+        problems = []
+        if record["status"] != "committed":
+            problems.append(
+                "a pairs commit is incomplete (status: pending) — "
+                "run `xrpl-trade pairs recover` before signing")
+        if (snap["sha256"], snap["revision"]) != (record["digest"],
+                                                  record["revision"]):
+            problems.append(
+                "approved.json does not match the pairs commit "
+                "record — signing is refused until the state is "
+                "reconciled")
+        bound = (prop.get("approved_sha256"), prop.get("pairs_revision"),
+                 prop.get("pairs_epoch"))
+        if bound != (record["digest"], record["revision"],
+                     record["epoch"]):
+            problems.append(
+                "this proposal was built against a different pairs "
+                "state (digest/revision/epoch) — the approved pairs "
+                "changed since it was proposed; rebuild the proposal")
+        return snap, problems
+
+
+# ---------- pairs validation (§6) ----------
+
+def _classify_currency(code):
+    """Classify one currency input (§6.1). Returns {kind, stored, wire,
+    display}: kind is xrp/standard/alias/hex; stored is the form written
+    to approved.json; wire is the 20-byte wire identity (or "XRP");
+    display is the §6.1 display form (verdict-6 projection). Raises
+    PairsError with the refusal reason."""
+    if not isinstance(code, str) or not code:
+        raise PairsError(f"invalid currency code {code!r}")
+    if code == "XRP":
+        return {"kind": "xrp", "stored": "XRP", "wire": "XRP",
+                "display": "XRP"}
+    if len(code) == 40 and all(c in "0123456789abcdefABCDEF"
+                               for c in code):
+        stored = code.upper()
+        raw = bytes.fromhex(stored).rstrip(b"\x00")
+        if not raw or any(b < 0x20 or b > 0x7E for b in raw):
+            raise PairsError(
+                f"currency {stored} is an opaque 160-bit code — it "
+                f"does not decode to a nonempty printable ASCII name, "
+                f"so its display form would be the raw hex text and "
+                f"its two spellings would split one asset's spend "
+                f"accounting; opaque codes are refused in this "
+                f"version (pairs spec §6.1, D9)")
+        return {"kind": "hex", "stored": stored, "wire": stored,
+                "display": raw.decode("ascii")}
+    if len(code) == 3 and code.isascii() and code.isalnum():
+        if any(ch.islower() for ch in code):
+            raise PairsError(
+                f"currency {code!r} is a lowercase standard code — "
+                f"refusing: the pair-name paths uppercase the name "
+                f"before the entry is read, so this pair would be "
+                f"silently traded as {code.upper()!r}; lowercase "
+                f"standard codes are refused in this version "
+                f"(pairs spec §6.1)")
+        return {"kind": "standard", "stored": code,
+                "wire": currency_wire_bytes(code), "display": code}
+    value = pair_currency_value(code)  # raises PairsError on bad input
+    return {"kind": "alias", "stored": code,
+            "wire": currency_wire_bytes(value),
+            "display": display_currency(value)}
+
+
+def _stored_assets_display(pairs):
+    """(wire_asset, display_form) for every side of every stored pair,
+    grandfathered entries included — the collision-check universe."""
+    out = []
+    for _key, p in (pairs or {}).items():
+        if not isinstance(p, dict):
+            continue
+        for cur_field, iss_field in (("base", "base_issuer"),
+                                     ("quote", "quote_issuer")):
+            cur = p.get(cur_field)
+            if not isinstance(cur, str):
+                continue
+            try:
+                wire = entry_wire_asset(cur, p.get(iss_field))
+                disp = pair_display_form(cur)
+            except PairsError:
+                continue
+            out.append((wire, disp))
+    return out
+
+
+def _validate_pair_add(stored_key, base_in, base_issuer, quote_in,
+                       quote_issuer, label, snap):
+    """Full §6 validation of a proposed add against the snapshot.
+    Returns (entry, problem): entry is the stored entry dict."""
+    if label is not None:
+        prob = validate_allowlist_label(label)
+        if prob:
+            return None, prob
+    try:
+        b = _classify_currency(base_in)
+        q = _classify_currency(quote_in)
+    except PairsError as e:
+        return None, str(e)
+    for cls, issuer, side in ((b, base_issuer, "base"),
+                              (q, quote_issuer, "quote")):
+        if cls["kind"] == "xrp":
+            if issuer is not None:
+                return None, (f"the {side} side is XRP (native) — an "
+                              f"issuer must not be given for XRP")
+        else:
+            if issuer is None:
+                return None, (f"an issuer is required for the {side} "
+                              f"side ({cls['stored']})")
+            prob = _strict_classic_address_problem(issuer)
+            if prob is not None:
+                return None, f"{side} issuer: {prob}"
+    bw = (b["wire"], None if b["kind"] == "xrp" else base_issuer)
+    qw = (q["wire"], None if q["kind"] == "xrp" else quote_issuer)
+    if bw == qw:
+        return None, ("the pair's two sides are the same asset — "
+                      "refusing")
+    # D9 outright refusal (§6.1, the USD case), wire-based — fix
+    # round 2 (SOL verdict 8): the SAME check the signer applies,
+    # wire_asset_refusal() on the wire asset the builder produces
+    # from each side. This validator runs at propose AND again at
+    # approve, so the ceremony refuses at both steps, for EVERY
+    # input form — plain aliases included: a stored "U$D" alias
+    # builds a nonstandard wire asset displaying as exactly 3
+    # chars, precisely what the signer refuses. Fix round 1
+    # applied this refusal only to explicit hex input further
+    # below, so the ceremony could commit a pair the signer then
+    # refused — after the commit had already advanced the epoch
+    # and revoked pending proposals. One shared helper, so add,
+    # approve, and signer semantics cannot drift again.
+    for wire in (bw, qw):
+        refusal = wire_asset_refusal(wire)
+        if refusal:
+            return None, (
+                f"{refusal} — display-colliding currencies are "
+                f"deferred in this version (D9), so the pairs "
+                f"ceremony refuses this pair at validation "
+                f"(spec §6.1)")
+    pairs = snap["pairs"]
+    if stored_key in pairs:
+        return None, (f"pair {stored_key} already exists — remove it "
+                      f"first (there is no silent overwrite)")
+    for key in pairs:
+        if isinstance(key, str) and key.upper() == stored_key:
+            return None, (f"the name {stored_key} collides under "
+                          f"lookup with the existing stored key "
+                          f"{key!r} — refusing to create a second key "
+                          f"that lookup cannot tell apart")
+    newset = frozenset((bw, qw))
+    for key, a, bb in _pair_entries_wire(pairs):
+        if a != bb and frozenset((a, bb)) == newset:
+            return None, (f"these assets are already an approved pair "
+                          f"under {key} (in either orientation) — "
+                          f"refusing a dual listing, which the signer "
+                          f"would deny as ambiguous")
+    # D9: display-collision rules (§6.1), for EVERY new side. (The
+    # outright 3-char-display refusal itself is the wire-based
+    # wire_asset_refusal() check above — shared with the signer;
+    # what remains here is the same-display/same-issuer/different-
+    # wire collision against stored assets and the other side.)
+    stored_assets = _stored_assets_display(pairs)
+    for cls, wire in ((b, bw), (q, qw)):
+        others = list(stored_assets)
+        other = qw if cls is b else bw
+        other_cls = q if cls is b else b
+        others.append((other, other_cls["display"]))
+        for (owire, odisp) in others:
+            if (odisp == cls["display"] and owire[1] == wire[1]
+                    and owire[0] != wire[0]):
+                return None, (
+                    f"currency {cls['stored']} displays as "
+                    f"{cls['display']!r} under the same issuer as a "
+                    f"different asset — display-colliding currencies "
+                    f"are deferred in this version (D9): the "
+                    f"signer's spend keys and trade preview are "
+                    f"display-derived and could not tell them apart")
+    entry = {"base": b["stored"], "base_issuer": bw[1],
+             "quote": q["stored"], "quote_issuer": qw[1]}
+    if label is not None:
+        entry["label"] = label
+    return entry, None
+
+
+def _select_remove_key(name, snap):
+    """The §6.4 exact-key selection for remove. Returns (key, entry,
+    problem): removal selects ONE exact stored key, verbatim."""
+    pairs = snap["pairs"]
+    if name in pairs:
+        return name, pairs[name], None
+    matches = [k for k in pairs
+               if isinstance(k, str) and k.upper() == name.upper()]
+    if len(matches) == 1:
+        return None, None, (
+            f"{name!r} is not a stored pair key — the exact stored "
+            f"key is {matches[0]!r}; re-run with: xrpl-trade pairs "
+            f"remove --pair {matches[0]}")
+    if len(matches) > 1:
+        return None, None, (
+            f"{name!r} matches several stored keys under lookup: "
+            f"{', '.join(sorted(matches))} — name one exactly; "
+            f"removal never guesses")
+    return None, None, (f"pair {name!r} is not in the approved pairs "
+                        f"— nothing to remove")
+
+
+# ---------- pairs pending records (§5) ----------
+
+def _pairs_change_hash(record):
+    """SHA-256 of the record's canonical JSON: binds the schema, op,
+    exact stored key, entry, label, base digest/revision/epoch,
+    creation and expiry times, and the unique proposal id."""
+    blob = json.dumps(record, sort_keys=True, separators=(",", ":"),
+                      ensure_ascii=False).encode("utf-8")
+    return hashlib.sha256(blob).hexdigest()
+
+
+def _validate_pairs_pending_record(record):
+    """Schema validation for a pairs pending-change record.
+    Returns a problem string, or None."""
+    if not isinstance(record, dict):
+        return "record is not a JSON object"
+    if set(record.keys()) != _PAIRS_PENDING_KEYS:
+        return "record keys do not match the pairs pending-change schema"
+    if record["schema"] != PAIRS_RECORD_VERSION \
+            or isinstance(record["schema"], bool):
+        return f"unsupported schema {record['schema']!r}"
+    pid = record["proposal_id"]
+    if not (isinstance(pid, str) and len(pid) == 32
+            and all(c in "0123456789abcdef" for c in pid)):
+        return "proposal_id is not 32 lowercase hex characters"
+    if record["op"] not in ("add", "remove"):
+        return f"unknown op {record['op']!r}"
+    if not isinstance(record["stored_key"], str):
+        return "stored_key is not a string"
+    if not isinstance(record["entry"], dict):
+        return "entry is not a JSON object"
+    label = record["label"]
+    if record["op"] == "remove" and label is not None:
+        return "a remove record must not carry a label"
+    if label is not None:
+        prob = validate_allowlist_label(label)
+        if prob:
+            return f"label: {prob}"
+    digest = record["base_approved_sha256"]
+    if not (isinstance(digest, str) and len(digest) == 64
+            and all(c in "0123456789abcdef" for c in digest)):
+        return "base_approved_sha256 is not a full sha256 hex digest"
+    for k in ("base_pairs_revision", "base_pairs_epoch"):
+        if not _valid_revision_value(record[k]):
+            return f"{k} is not a non-negative integer"
+    for k in ("created_at", "expires_at"):
+        if not isinstance(record[k], int) or isinstance(record[k], bool):
+            return f"{k} is not an integer timestamp"
+    return None
+
+
+def _read_pairs_pending_record(path):
+    """Returns (record, problem)."""
+    try:
+        record = json.loads(path.read_text())
+    except (OSError, json.JSONDecodeError) as e:
+        return None, f"unreadable record ({e})"
+    prob = _validate_pairs_pending_record(record)
+    if prob:
+        return None, prob
+    return record, None
+
+
+# ---------- pairs rendering (§7) ----------
+
+def _pair_side_text(cur, issuer):
+    if cur == "XRP":
+        return "XRP (native)"
+    return f"{cur} (issuer {issuer})"
+
+
+def _render_pairs_diff(op, stored_key, entry, pairs_before, snap,
+                       entered_name=None):
+    """Render the change diff from LIVE state (§7): at propose time
+    and again inside approve's critical section — never stored text.
+    Every line is escaped with truncation disabled: addresses and
+    pair names are never cut."""
+    raw = []
+    n = len(pairs_before)
+    if entered_name is not None and entered_name != stored_key:
+        raw.append(f"pair name as entered: {entered_name}")
+    if op == "add":
+        raw.append("add to the approved trading pairs:")
+        raw.append(f"  pair: {stored_key}")
+        raw.append(f"  base: {_pair_side_text(entry['base'], entry.get('base_issuer'))}")
+        raw.append(f"  quote: {_pair_side_text(entry['quote'], entry.get('quote_issuer'))}")
+        if entry.get("label") is not None:
+            raw.append(f"  label: {entry['label']}")
+        raw.append(f"  pairs: {n} → {n + 1}")
+        raw.append("  offers on this pair become signable once applied")
+    else:
+        raw.append("remove from the approved trading pairs:")
+        raw.append(f"  pair: {stored_key}")
+        raw.append(f"  base: {_pair_side_text(entry.get('base'), entry.get('base_issuer'))}")
+        raw.append(f"  quote: {_pair_side_text(entry.get('quote'), entry.get('quote_issuer'))}")
+        if entry.get("label") is not None:
+            raw.append(f"  label: {entry['label']}")
+        raw.append(f"  pairs: {n} → {n - 1}")
+        raw.append("  offers on this pair will be DENIED once applied")
+        if _pair_referenced_elsewhere(stored_key):
+            raw.append("  ⚠ this pair name is referenced by favorites "
+                       "or templates — those references are not "
+                       "updated by this removal")
+    if snap["state"] == "missing":
+        raw.append("  approved.json will be CREATED")
+    else:
+        raw.append(f"  base approved.json sha256: {snap['sha256']}")
+    raw.append(f"  base pairs_revision: {snap['revision']}")
+    raw.append(f"  base pairs epoch: {snap['epoch']}")
+    return [safe_terminal_text(ln, max_len=None) for ln in raw]
+
+
+def _pair_referenced_elsewhere(stored_key):
+    """True when the pair name appears in the favorites or templates
+    files (a local text scan — §7's removal warning, never a block)."""
+    for path in (FAVORITES_PATH, TEMPLATES_PATH):
+        try:
+            if path.exists() and stored_key in path.read_text(
+                    errors="replace"):
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def _pairs_audit_baseline():
+    """(digest, revision, epoch) recorded by the latest STATE-BEARING
+    pairs audit event, or None when there is none (§7).
+
+    The binding is read ONLY from the event's dedicated `pairs_after`
+    structured fields, type-validated (fix round 1, SOL finding 4):
+    the free-form note also carries operator-supplied pair text, so a
+    note that merely CONTAINS binding-looking text must never steer
+    the divergence comparison."""
+    if not AUDIT_PATH.exists():
+        return None
+    baseline = None
+    try:
+        text = AUDIT_PATH.read_text(errors="replace")
+    except OSError:
+        return None
+    for line in text.splitlines():
+        try:
+            e = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(e, dict) \
+                or e.get("action") not in PAIRS_STATE_BEARING_ACTIONS:
+            continue
+        pa = e.get("pairs_after")
+        if not isinstance(pa, dict):
+            continue
+        digest, rev, epoch = pa.get("digest"), pa.get("revision"), \
+            pa.get("epoch")
+        if isinstance(digest, str) and len(digest) == 64 \
+                and all(c in "0123456789abcdef" for c in digest) \
+                and _valid_revision_value(rev) \
+                and _valid_revision_value(epoch):
+            baseline = (digest, rev, epoch)
+    return baseline
+
+
+def _pairs_divergence_lines(snap_digest, snap_revision, record):
+    """The §7 divergence report: two separate comparisons, each with
+    its own cause-free line."""
+    lines = []
+    baseline = _pairs_audit_baseline()
+    if record is None:
+        lines.append(PAIRS_NO_BASELINE_LINE)
+        return lines
+    committed = (record["digest"], record["revision"], record["epoch"])
+    if baseline is None:
+        lines.append(PAIRS_NO_BASELINE_LINE)
+    elif baseline != committed:
+        lines.append(PAIRS_DIVERGENCE_NOTE)
+    if snap_digest is not None \
+            and (snap_digest, snap_revision) != (record["digest"],
+                                                 record["revision"]):
+        lines.append(PAIRS_RECORD_DIVERGENCE_NOTE)
+    return lines
+
+
+def _pairs_start_state_problem(snap):
+    """Ordinary edits require a matching committed state (§9.3).
+    Returns refusal lines, or None."""
+    record = snap["record"]
+    if record["status"] != "committed":
+        return ["a pairs commit is incomplete (status: pending) — "
+                "run `xrpl-trade pairs recover` first; no change "
+                "can be proposed or applied until the commit is "
+                "resolved"]
+    if (snap["sha256"], snap["revision"]) != (record["digest"],
+                                              record["revision"]):
+        return [PAIRS_RECORD_DIVERGENCE_NOTE,
+                "reconcile the state first (restore approved.json, "
+                "or remove ~/.xrpl/pairs-commit.json deliberately "
+                "to re-baseline it) — no change can be proposed "
+                "from a state the ceremony cannot bind"]
+    return None
+
+
+def _pairs_pending_slot_lines(now, snap):
+    """The pending-slot check (§5): expired records are deleted +
+    audited and do not block; a live record blocks and its diff is
+    rendered; a malformed record blocks with a refusal (cancel is
+    the escape hatch). Returns (blocked, lines)."""
+    pdir = pairs_pending_dir()
+    if not pdir.exists():
+        return False, []
+    for path in sorted(pdir.glob("*.json")):
+        record, prob = _read_pairs_pending_record(path)
+        if record is None:
+            return True, [
+                "a pending pairs change record exists but is "
+                f"malformed ({prob}) — refusing to record another",
+                "run `xrpl-trade pairs cancel` to clear it"]
+        if now >= record["expires_at"]:
+            path.unlink(missing_ok=True)
+            audit("pairs_change_expired", path.stem, None, "local",
+                  "-", "expired", note=f"change_hash={path.stem}")
+            continue
+        lines = ["a pending pairs change already exists — refusing "
+                 "to record another:"]
+        lines += _render_pairs_diff(record["op"], record["stored_key"],
+                                    record["entry"], snap["pairs"],
+                                    snap)
+        lines.append(f"pending change hash: {path.stem}")
+        lines.append("approve it (`xrpl-trade pairs approve "
+                     "--hash <hash>`) or cancel it (`xrpl-trade "
+                     "pairs cancel`) first")
+        return True, lines
+    return False, []
+
+
+def _pairs_read_only_lines():
+    return ["READ-ONLY MODE: pairs changes are disabled.",
+            "Run `xrpl-trade live` first if you want to change the "
+            "approved pairs."]
+
+
+def pairs_propose(op, pair_name, base=None, base_issuer=None,
+                  quote=None, quote_issuer=None, label=None):
+    """`pairs add/remove` (§5): validate, render the exact diff,
+    record ONE pending change. NEVER writes approved.json."""
+    action = "pairs_add" if op == "add" else "pairs_remove"
+    if is_read_only():
+        audit(action, None, None, "local", "-", "refused",
+              note="read-only mode")
+        return 1, _pairs_read_only_lines()
+    with policy_lock():
+        try:
+            snap = _load_snapshot_locked()
+        except PairsError as e:
+            return 1, [str(e)]
+        problem_lines = _pairs_start_state_problem(snap)
+        if problem_lines:
+            return 1, problem_lines
+        now = int(time.time())
+        blocked, slot_lines = _pairs_pending_slot_lines(now, snap)
+        if blocked:
+            return 1, slot_lines
+        if op == "add":
+            stored_key = pair_name.upper()
+            entry, prob = _validate_pair_add(
+                stored_key, base, base_issuer, quote, quote_issuer,
+                label, snap)
+            if prob:
+                audit(action, None, None, "local", "-", "refused",
+                      note=prob)
+                return 1, [prob]
+            rec_label = label
+        else:
+            stored_key, entry, prob = _select_remove_key(pair_name, snap)
+            if prob:
+                audit(action, None, None, "local", "-", "refused",
+                      note=prob)
+                return 1, [prob]
+            rec_label = None
+        record = {
+            "schema": PAIRS_RECORD_VERSION,
+            "op": op,
+            "stored_key": stored_key,
+            "entry": entry,
+            "label": rec_label,
+            "base_approved_sha256": snap["sha256"],
+            "base_pairs_revision": snap["revision"],
+            "base_pairs_epoch": snap["epoch"],
+            "created_at": now,
+            "expires_at": now + PAIRS_PENDING_TTL_SECONDS,
+            "proposal_id": secrets.token_hex(16),
+        }
+        change_hash = _pairs_change_hash(record)
+        pdir = pairs_pending_dir()
+        pdir.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(pdir, 0o700)
+        except OSError:
+            pass
+        final = pdir / f"{change_hash}.json"
+        tmp = pdir / f"{change_hash}.json.tmp"
+        try:
+            tmp.write_text(json.dumps(record, indent=2, sort_keys=True)
+                           + "\n")
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, final)
+        except OSError as e:
+            return 1, [f"could not record the pending change: {e}"]
+        audit(f"pairs_{op}_proposed", change_hash, None, "local", "-",
+              "proposed",
+              note=f"pair={stored_key} change_hash={change_hash}")
+        lines = _render_pairs_diff(
+            op, stored_key, entry, snap["pairs"], snap,
+            entered_name=pair_name if op == "add" else None)
+        lines += ["",
+                  f"pending change hash: {change_hash}",
+                  f"to apply:  xrpl-trade pairs approve --hash "
+                  f"{change_hash}",
+                  "to cancel: xrpl-trade pairs cancel",
+                  "this pending change expires in 1 hour"]
+        return 0, lines
+
+
+def pairs_approve(supplied_hash, emit=None):
+    """`pairs approve --hash <full>` (§5/§9.3): ONE critical section
+    under the policy lock — read-only recheck, record validation +
+    hash recomputation, expiry, commit-state check, staleness by
+    (digest, revision, epoch), full §6 revalidation, diff re-render
+    (emitted BEFORE the commit), then the two-phase commit whose
+    durable point is the finalized commit record; the audit append
+    follows it. `emit` receives the re-rendered diff lines inside the
+    critical section, before any state file is replaced."""
+    if not (isinstance(supplied_hash, str) and len(supplied_hash) == 64
+            and all(c in "0123456789abcdef" for c in supplied_hash)):
+        return 1, ["that is not a full change hash (64 hex "
+                   "characters) — copy the full hash from the "
+                   "add/remove output"]
+    with policy_lock():
+        if is_read_only():
+            audit("pairs_approve", supplied_hash, None, "local", "-",
+                  "refused", note="read-only mode")
+            return 1, _pairs_read_only_lines()
+        path = pairs_pending_dir() / f"{supplied_hash}.json"
+        if not path.exists():
+            audit("pairs_approve", supplied_hash, None, "local", "-",
+                  "refused", note="no pending change with that hash")
+            return 1, ["no pending pairs change with that hash — "
+                       "nothing applied"]
+        record, prob = _read_pairs_pending_record(path)
+        if record is None:
+            audit("pairs_approve", supplied_hash, None, "local", "-",
+                  "refused",
+                  note=f"pending record malformed: {prob}")
+            return 1, [f"the pending pairs change record is "
+                       f"malformed ({prob}) — refusing; nothing "
+                       f"applied"]
+        if _pairs_change_hash(record) != supplied_hash:
+            audit("pairs_approve", supplied_hash, None, "local", "-",
+                  "refused", note="change hash mismatch")
+            return 1, ["the pending record's contents do not match "
+                       "its change hash — refusing; nothing applied"]
+        now = int(time.time())
+        if now >= record["expires_at"]:
+            path.unlink(missing_ok=True)
+            audit("pairs_change_expired", supplied_hash, None,
+                  "local", "-", "expired",
+                  note=f"change_hash={supplied_hash}")
+            audit("pairs_approve", supplied_hash, None, "local", "-",
+                  "refused", note="pending change expired")
+            return 1, ["this pending pairs change has expired — "
+                       "nothing applied; run the add/remove command "
+                       "again"]
+        try:
+            snap = _load_snapshot_locked()
+        except PairsError as e:
+            return 1, [str(e)]
+        problem_lines = _pairs_start_state_problem(snap)
+        if problem_lines:
+            return 1, problem_lines
+        if (record["base_approved_sha256"] != snap["sha256"]
+                or record["base_pairs_revision"] != snap["revision"]
+                or record["base_pairs_epoch"] != snap["epoch"]):
+            audit("pairs_approve", supplied_hash, None, "local", "-",
+                  "refused",
+                  note="pairs state changed since the change was "
+                       "proposed (stale base binding)")
+            return 1, ["the approved pairs have changed since this "
+                       "change was proposed — the pending change is "
+                       "stale and was NOT applied",
+                       "run `xrpl-trade pairs cancel`, then propose "
+                       "the change again"]
+        op = record["op"]
+        stored_key = record["stored_key"]
+        if op == "add":
+            entry, prob = _validate_pair_add(
+                stored_key, record["entry"].get("base"),
+                record["entry"].get("base_issuer"),
+                record["entry"].get("quote"),
+                record["entry"].get("quote_issuer"),
+                record["label"], snap)
+            if prob:
+                audit("pairs_approve", supplied_hash, None, "local",
+                      "-", "refused",
+                      note=f"recorded change failed revalidation: {prob}")
+                return 1, [prob]
+            if entry != record["entry"]:
+                audit("pairs_approve", supplied_hash, None, "local",
+                      "-", "refused",
+                      note="re-derived entry differs from the record")
+                return 1, ["the re-derived change differs from the "
+                           "recorded change — refusing; nothing "
+                           "applied"]
+        else:
+            key, current, prob = _select_remove_key(stored_key, snap)
+            if prob or key != stored_key or current != record["entry"]:
+                audit("pairs_approve", supplied_hash, None, "local",
+                      "-", "refused",
+                      note="recorded removal no longer matches live "
+                           "state")
+                return 1, ["the pair recorded for removal no longer "
+                           "matches the live state — refusing; "
+                           "nothing applied"]
+            entry = record["entry"]
+        lines = _render_pairs_diff(op, stored_key, entry,
+                                   snap["pairs"], snap)
+        if emit is not None:
+            emit(lines)
+            lines = []
+        # Build the new document: the strict-parsed live doc (unknown
+        # top-level keys preserved), with pairs_revision advanced.
+        import copy as _copy
+        doc = _copy.deepcopy(snap["doc"]) if snap["doc"] is not None \
+            else {"pairs": {}}
+        doc.setdefault("pairs", {})
+        if op == "add":
+            doc["pairs"][stored_key] = entry
+        else:
+            del doc["pairs"][stored_key]
+        new_revision = snap["revision"] + 1
+        doc["pairs_revision"] = new_revision
+        data = _approved_bytes(doc)
+        new_digest = hashlib.sha256(data).hexdigest()
+        commit = snap["record"]
+        new_epoch = commit["epoch"] + 1
+        # Phase 1: the commit record goes pending.
+        _write_pairs_commit({
+            "schema": PAIRS_COMMIT_SCHEMA, "status": "pending",
+            "digest": commit["digest"], "revision": commit["revision"],
+            "epoch": commit["epoch"],
+            "pending": {"digest": new_digest, "revision": new_revision,
+                        "epoch": new_epoch}})
+        # Phase 2: approved.json is atomically replaced.
+        _durable_write_bytes(APPROVED_PATH, data)
+        # Phase 3: the finalized commit record — THE durable commit
+        # point.
+        _write_pairs_commit({
+            "schema": PAIRS_COMMIT_SCHEMA, "status": "committed",
+            "digest": new_digest, "revision": new_revision,
+            "epoch": new_epoch, "pending": None})
+        # Phase 4: the audit append, after the commit point.
+        note = (f"op={op} pair={stored_key} "
+                f"entry={json.dumps(entry, sort_keys=True)} "
+                f"change_hash={supplied_hash} "
+                f"proposal_id={record['proposal_id']} "
+                f"before_digest={snap['sha256']} "
+                f"before_revision={snap['revision']} "
+                f"before_epoch={snap['epoch']} "
+                f"after_digest={new_digest} "
+                f"after_revision={new_revision} "
+                f"after_epoch={new_epoch}")
+        try:
+            audit("pairs_applied", supplied_hash, None, "local", "-",
+                  "applied", note=note,
+                  pairs_after={"digest": new_digest,
+                               "revision": new_revision,
+                               "epoch": new_epoch})
+        except Exception as e:  # noqa: BLE001 — §5 partial outcome
+            path.unlink(missing_ok=True)
+            return 1, [
+                f"⚠️ APPLIED, AUDIT FAILED — this pairs change WAS "
+                f"applied and committed (epoch {new_epoch}), but its "
+                f"audit record could not be written ({e}).",
+                "Signing is NOT blocked: admission reads the commit "
+                "record, not the audit log. `xrpl-trade pairs list` "
+                "will show the divergence note until the next "
+                "state-bearing event. Do NOT re-run approve — the "
+                "change is already in effect and the pending record "
+                "has been cleared."]
+        path.unlink(missing_ok=True)
+        lines += ["",
+                  f"✓ pairs {op} applied — approved.json sha256 now "
+                  f"{new_digest[:16]}…, epoch {new_epoch}"]
+        return 0, lines
+
+
+def pairs_cancel():
+    """`pairs cancel`: delete the pending record. Works in read-only
+    mode — cancelling only ever removes a pending change."""
+    with policy_lock():
+        pdir = pairs_pending_dir()
+        paths = sorted(pdir.glob("*.json")) if pdir.exists() else []
+        if not paths:
+            return 0, ["no pending pairs change to cancel"]
+        path = paths[0]
+        stem = path.stem
+        record, _prob = _read_pairs_pending_record(path)
+        now = int(time.time())
+        path.unlink(missing_ok=True)
+        if record is not None and now >= record["expires_at"]:
+            audit("pairs_change_expired", stem, None, "local", "-",
+                  "expired", note=f"change_hash={stem}")
+            return 0, [f"the pending pairs change ({stem[:16]}…) had "
+                       f"already expired — cleared"]
+        if record is not None:
+            audit("pairs_change_cancelled", stem, None, "local", "-",
+                  "cancelled",
+                  note=f"op={record['op']} pair={record['stored_key']} "
+                       f"change_hash={stem}")
+            return 0, [f"pending pairs change cancelled: "
+                       f"{record['op']} {record['stored_key']} — "
+                       f"change hash {stem}"]
+        audit("pairs_change_cancelled", stem, None, "local", "-",
+              "cancelled", note="record was malformed")
+        return 0, ["pending pairs change record was malformed — "
+                   "cleared"]
+
+
+def pairs_recover():
+    """`pairs recover` (§9.3): finalize an interrupted commit. The
+    pending epoch is preserved in EVERY finalize path — a pending
+    record over old live bytes can mean the replacement never landed
+    OR that it landed and the old file was restored, and recovery
+    cannot prove "never landed", so an interrupted apply always
+    consumes its epoch. Works in read-only mode (it changes no pair)."""
+    with policy_lock():
+        try:
+            record = _read_pairs_commit()
+        except PairsError as e:
+            return 1, [str(e)]
+        if record is None:
+            return 0, ["no pairs commit record exists — nothing to "
+                       "recover (the record is created on first use)"]
+        try:
+            state, doc, digest, revision = _read_approved_strict()
+        except PairsError as e:
+            return 1, [str(e)]
+        if record["status"] == "committed":
+            if (digest, revision) == (record["digest"],
+                                      record["revision"]):
+                return 0, ["pairs commit state is committed and "
+                           "matches approved.json — nothing to "
+                           "recover"]
+            return 1, [PAIRS_RECORD_DIVERGENCE_NOTE,
+                       "no commit is pending, so recovery has "
+                       "nothing to finalize — reconcile the state by "
+                       "hand (restore approved.json, or remove "
+                       "~/.xrpl/pairs-commit.json deliberately to "
+                       "re-baseline)"]
+        pend = record["pending"]
+        if (digest, revision) == (pend["digest"], pend["revision"]):
+            new = {"schema": PAIRS_COMMIT_SCHEMA, "status": "committed",
+                   "digest": pend["digest"],
+                   "revision": pend["revision"], "epoch": pend["epoch"],
+                   "pending": None}
+            outcome = "finalized-landed"
+        elif (digest, revision) == (record["digest"],
+                                    record["revision"]):
+            new = {"schema": PAIRS_COMMIT_SCHEMA, "status": "committed",
+                   "digest": record["digest"],
+                   "revision": record["revision"],
+                   "epoch": pend["epoch"], "pending": None}
+            outcome = "finalized-rolled-back"
+        else:
+            return 1, ["the live pairs state matches neither side of "
+                       "the interrupted commit — recovery refuses to "
+                       "guess; the commit record stays pending for "
+                       "investigation"]
+        _write_pairs_commit(new)
+        note = (f"outcome={outcome} after_digest={new['digest']} "
+                f"after_revision={new['revision']} "
+                f"after_epoch={new['epoch']}")
+        try:
+            audit("pairs_recovery", None, None, "local", "-",
+                  "recovered", note=note,
+                  pairs_after={"digest": new["digest"],
+                               "revision": new["revision"],
+                               "epoch": new["epoch"]})
+        except Exception as e:  # noqa: BLE001 — finalized, unaudited
+            return 1, [
+                f"recovery finalized ({outcome}) — the commit record "
+                f"is committed at epoch {new['epoch']}, but the audit "
+                f"append failed ({e}). Signing works against the new "
+                f"epoch; `xrpl-trade pairs list` will show the "
+                f"divergence note until the next state-bearing event."]
+        return 0, [f"✓ pairs commit recovered: {outcome} — epoch now "
+                   f"{new['epoch']}, revision {new['revision']}"]
+
+
+def pairs_list():
+    """`pairs list`: the diagnostic listing (§9.1/§7). Tolerant —
+    reports readable entries and names anomalies; never feeds a
+    proposal or a signature. Works in read-only mode."""
+    state, pairs, digest, revision, anomalies = _read_approved_tolerant()
+    try:
+        record = _read_pairs_commit()
+        record_problem = None
+    except PairsError as e:
+        record, record_problem = None, str(e)
+    n = len(pairs) if pairs else 0
+    lines = [f"approved trading pairs — {n} entries"]
+    if state == "missing":
+        lines.append("approved.json: MISSING (no file) — the missing "
+                     "state binds proposals to the pairs-missing "
+                     "marker")
+    elif digest:
+        lines.append(f"approved.json sha256: {digest}")
+    if record is not None:
+        lines.append(f"pairs_revision: {revision}   epoch "
+                     f"(revocation generation): {record['epoch']}   "
+                     f"commit record: {record['status']}")
+    elif record_problem:
+        lines.append(f"⚠ {record_problem}")
+    for a in anomalies:
+        lines.append(f"⚠ {a}")
+    if pairs:
+        wire_seen = {}
+        for key in sorted(pairs):
+            p = pairs[key]
+            if not isinstance(p, dict):
+                lines.append(safe_terminal_text(
+                    f"{key}: ⚠ malformed entry (not an object)",
+                    max_len=None))
+                continue
+            line = (f"{key}: "
+                    f"{_pair_side_text(p.get('base'), p.get('base_issuer'))}"
+                    f" / "
+                    f"{_pair_side_text(p.get('quote'), p.get('quote_issuer'))}")
+            if p.get("label") is not None:
+                line += f"  {p['label']}"
+            lines.append(safe_terminal_text(line, max_len=None))
+            if isinstance(key, str) and key != key.upper():
+                lines.append(
+                    f"  ⚠ {key} is not in lookup form — unreachable "
+                    f"by --pair name (grandfathered; the signer's "
+                    f"pair gate still honors it)")
+            try:
+                a = entry_wire_asset(p.get("base"), p.get("base_issuer"))
+                b = entry_wire_asset(p.get("quote"), p.get("quote_issuer"))
+                if a != b:
+                    fs = frozenset((a, b))
+                    if fs in wire_seen:
+                        lines.append(
+                            f"  ⚠ {key} lists the same assets as "
+                            f"{wire_seen[fs]} in the other orientation "
+                            f"— a dual listing; the signer refuses "
+                            f"offers on it as ambiguous")
+                    else:
+                        wire_seen[fs] = key
+            except PairsError:
+                lines.append(f"  ⚠ {key} has an unusable currency "
+                             f"definition")
+    # A pending change, if one is recorded.
+    pdir = pairs_pending_dir()
+    if pdir.exists():
+        for path in sorted(pdir.glob("*.json")):
+            record_p, prob = _read_pairs_pending_record(path)
+            if record_p is None:
+                lines.append(f"⚠ a pending pairs change record is "
+                             f"malformed ({prob}) — `xrpl-trade pairs "
+                             f"cancel` clears it")
+            else:
+                lines.append("")
+                lines.append("pending pairs change:")
+                if pairs is not None:
+                    snap_like = {"pairs": pairs, "state": state,
+                                 "sha256": digest or PAIRS_MISSING_SHA256,
+                                 "revision": revision or 0,
+                                 "epoch": record["epoch"] if record else 0}
+                    lines += _render_pairs_diff(
+                        record_p["op"], record_p["stored_key"],
+                        record_p["entry"], pairs, snap_like)
+                lines.append(f"pending change hash: {path.stem}")
+    lines += _pairs_divergence_lines(
+        digest, revision,
+        record if record_problem is None else None)
+    # EVERY rendered line is escaped in full (fix round 1, SOL
+    # finding 4): pair keys, labels, and file-derived diagnostics are
+    # operator/ledger-shaped text, and the warning lines above
+    # interpolate raw keys. Escaping is idempotent for the lines that
+    # were already escaped at construction (the diff render, the
+    # entry lines), so one final pass covers all of them uniformly.
+    return 0, [safe_terminal_text(ln, max_len=None) for ln in lines]
+
+
 def decode_nft_uri(uri_hex, limit=90):
     """Hex-decode an NFToken URI for display. Never raises.
 
@@ -3882,6 +5358,28 @@ def tx_tokens(tx):
     def add_amount(a):
         if isinstance(a, dict):
             toks.add(norm_token(a["currency"], a.get("issuer")))
+
+    ttype = tx.get("TransactionType")
+    if ttype == "OfferCreate":
+        add_amount(tx.get("TakerPays"))
+        add_amount(tx.get("TakerGets"))
+    elif ttype == "TrustSet":
+        add_amount(tx.get("LimitAmount"))
+    elif ttype == "Payment":
+        add_amount(tx.get("Amount"))
+    toks.discard(("XRP", None))
+    return toks
+
+
+def tx_tokens_wire(tx):
+    """tx_tokens() over WIRE identity (pairs spec §6.1): every non-XRP
+    amount's (wire currency hex, issuer), native XRP excluded. Used by
+    the signer when a pairs snapshot is in force."""
+    toks = set()
+
+    def add_amount(a):
+        if isinstance(a, dict):
+            toks.add(amount_wire_asset(a))
 
     ttype = tx.get("TransactionType")
     if ttype == "OfferCreate":
@@ -4509,7 +6007,7 @@ def check_protected_files(extra=()):
     # giveaway.json (which may hold the donation-wallet seed).
     for p in (POLICY_PATH, PROFILES_PATH, APPROVED_PATH, FAVORITES_PATH,
               STATE_PATH, STATE_LOCK_PATH, policy_lock_path(), AUDIT_PATH,
-              AUTOPILOT_PATH, *extra):
+              AUTOPILOT_PATH, pairs_commit_path(), *extra):
         if not p.exists():
             continue
         st = p.stat()
@@ -6072,7 +7570,7 @@ def verify_batch_outcome(client, outer_hash, inner_hashes,
 
 
 def audit(action, proposal_hash, tx_hash, network, account, result, note="",
-          spends=None):
+          spends=None, pairs_after=None):
     XRPL_DIR.mkdir(parents=True, exist_ok=True)
     entry = {
         "ts": int(time.time()),
@@ -6086,6 +7584,15 @@ def audit(action, proposal_hash, tx_hash, network, account, result, note="",
     }
     if spends:
         entry["spends"] = {k: str(v) for k, v in spends.items()}
+    if pairs_after is not None:
+        # The committed pairs binding as DEDICATED structured fields
+        # (fix round 1, SOL finding 4): §7's baseline selection reads
+        # these and only these — the free-form note also carries
+        # operator-supplied pair text and is never parsed for state.
+        entry["pairs_after"] = {
+            "digest": pairs_after["digest"],
+            "revision": pairs_after["revision"],
+            "epoch": pairs_after["epoch"]}
     new_file = not AUDIT_PATH.exists()
     with AUDIT_PATH.open("a") as f:
         f.write(json.dumps(entry) + "\n")

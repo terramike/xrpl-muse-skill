@@ -212,7 +212,8 @@ current `xrpl-trade`.
 - **Network lock**: default `testnet`. Mainnet proposals **hard-fail** until
   you explicitly opt in.
 - **Protected files**: the signer refuses to run if the policy, allowlist,
-  state, lock, audit, or autopilot files are not owner-only `0600`. This catches
+  pairs commit record (`pairs-commit.json`), state, lock, audit, or autopilot
+  files are not owner-only `0600`. This catches
   accidental exposure — it does not replace the privileged boundary below.
 - **Crash-safe submission**: sign → bind the reservation to the signed hash
   and `LastLedgerSequence` → persist to the audit log → submit → wait for the
@@ -465,6 +466,81 @@ Rules of the ceremony:
   signer. An older signer refuses a policy file containing labeled
   entries (unknown key — fail-closed). Downgrading with labeled
   entries in place requires removing the labels first.
+
+### Managing the approved trading pairs: the pairs ceremony
+
+The approved pairs in `~/.xrpl/approved.json` decide which offers the
+signer will sign at all, so editing them is a ceremony with the same
+shape as the allowlist's. `add`/`remove` write NOTHING — they
+validate the pair (issuers by real base58 checksum; currencies by
+their 160-bit wire identity, not their display text), print the exact
+diff, and record ONE pending change under a change hash. A separate
+`approve` step, carrying the full hash, applies exactly that change
+as a two-phase commit recorded in `~/.xrpl/pairs-commit.json`.
+There is no bypass: no flag, environment variable, or config key
+applies a change without the two steps.
+
+```bash
+# STEP 1 — propose the change (an agent may run this step, then show
+# the operator the printed diff + change hash):
+xrpl-trade pairs add --pair USD/XRP --base USD --base-issuer r… \
+    --quote XRP [--label "…"]
+xrpl-trade pairs remove --pair USD/XRP   # the EXACT stored key
+# → prints the exact diff + the full change hash; approved.json unchanged.
+
+# STEP 2 — HUMAN STEP: the operator approves that exact hash, and
+# only on the operator's explicit yes for that hash:
+xrpl-trade pairs approve --hash <full 64-char change hash>
+
+xrpl-trade pairs list     # pairs, any pending change, revision/epoch,
+                          # and divergence notes (bare `pairs` = list)
+xrpl-trade pairs cancel   # discard the pending change
+xrpl-trade pairs recover  # finalize an interrupted commit (works
+                          # in read-only mode; changes no pair)
+```
+
+Rules of the ceremony:
+
+- One pending change at a time; it expires after 1 hour. `approve`
+  re-derives and re-validates everything inside the policy lock
+  (mode rechecked there), re-renders the diff from live state, and
+  only then commits: commit record pending → `approved.json`
+  atomically replaced → commit record finalized (the durable commit
+  point) → audit append. A crash between steps leaves a pending
+  commit that `pairs recover` finalizes; signer admission refuses
+  until it is resolved.
+- Every proposal (format `xrpl-proposal/5`) binds the pairs state —
+  digest, `pairs_revision`, and epoch — that it was built against.
+  ANY applied pairs change (add or remove) revokes every outstanding
+  proposal, including Batch proposals; restoring an older
+  `approved.json` does not un-revoke them (the epoch only moves
+  forward). Format-4 proposals do not bind the pairs state and are
+  refused with a rebuild instruction.
+- Read-only mode refuses `add`/`remove`/`approve`; `list`,
+  `cancel`, and `recover` still work.
+- Pair names resolve by lookup form (uppercased). An add whose name
+  collides with ANY existing key under lookup is refused; removal
+  names ONE exact stored key, which is also the repair path for
+  legacy mixed-case keys (e.g. `xSPECTAR/XRP`), which `pairs list`
+  flags as unreachable by name. Listing the same assets in both
+  orientations is refused at add time; a grandfathered dual listing
+  is reported by `list` and its offers are refused at signing as
+  ambiguous.
+- Currency identity is the wire value: a standard code, its
+  lowercase spelling, and a 160-bit hex code displaying as that code
+  are three different assets. Lowercase standard codes are refused
+  (the name paths would silently trade them as the uppercase code),
+  and hex codes whose display form collides with another asset's —
+  or that decode to a 3-character standard-looking code, or to
+  nothing printable — are refused in this version.
+- A pair entry may carry an optional display-only `label` (1–40
+  characters, no control/format characters; written only by this
+  ceremony — it never affects enforcement).
+- `pairs list` compares the committed state against the audit log's
+  latest state-bearing event and against the live file, and prints a
+  cause-free divergence note when they disagree (it never guesses
+  why). On an install with no ceremony history it prints the
+  no-baseline line instead.
 
 ## NFTs
 

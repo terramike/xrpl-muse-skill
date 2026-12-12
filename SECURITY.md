@@ -177,7 +177,8 @@ invocation, before proposal verification and signing. Verified behavior
 (covered by regression tests):
 
 - Every *existing* protected file — `policy.json`, `approved.json`,
-  `favorites.json`, `state.json`, `state.lock`, `audit.log` (plus
+  `pairs-commit.json`, `favorites.json`, `state.json`, `state.lock`,
+  `audit.log` (plus
   `giveaway_policy.json` and `giveaway.json` in giveaway mode) — must be
   owned by the current UID and have no group/world permission bits, or
   the signer refuses to run.
@@ -212,6 +213,57 @@ propose→approve→sign ceremony with genuine per-transaction human
 approval, and a deployment where the agent cannot rewrite the signer
 or its policy. Without that deployment, same-user installs stay
 testnet-only.
+
+### The pairs ceremony and its trust statement
+
+Changes to `approved.json` (the approved trading pairs) happen only
+through the same two-step shape: `xrpl-trade pairs add|remove`
+records ONE pending change under a change hash (writes nothing); a
+human-run `xrpl-trade pairs approve --hash <full hash>` applies
+exactly that change as a two-phase commit whose durable point is
+the finalized commit record in `~/.xrpl/pairs-commit.json` (a
+protected file, above); the audit append follows the commit point.
+Every proposal binds the pairs state (digest, `pairs_revision`,
+epoch) it was built against, and the signer admits a proposal only
+when the commit record is committed, the live file matches the
+record, and the proposal's bound state equals the record — all read
+as ONE snapshot under the shared policy lock, which also feeds
+every pair, token, orientation, and pricing check in that signing
+run.
+
+The change hash IDENTIFIES a change; it does not authenticate
+the human. A process running as the same OS user can read or
+compute the hash, can invoke the ceremony itself, and can
+still edit `approved.json` directly — the ceremony governs the
+supported path, not the filesystem. What the design actually
+guarantees:
+
+- Supported-path changes are two-step, diff-rendered,
+  hash-bound, expiring, and audit-logged, and each apply
+  advances the commit record at apply time.
+- Out-of-band edits are CONSEQUENTIAL, not silent: they break
+  the admission invariant (live state no longer matches the
+  commit record), so outstanding proposals are refused
+  rather than re-checked against altered pair state, and the
+  divergence note in `pairs list` surfaces the discrepancy —
+  without ever assigning its cause.
+- The shared lock coordinates the BUILT-IN writers only; it
+  excludes no other process.
+- The audit guarantee has a crash window: because the commit
+  point precedes the audit append, a crash or append failure
+  in between leaves a committed change with no event. The
+  signer is never blocked by this state — admission reads the
+  commit record, not the audit log — and the divergence note
+  detects it until the next state-bearing event. The window
+  is stated, not hidden.
+- Revocation durability is scoped: it survives edits and
+  restores of `approved.json` alone. Restoring the commit
+  record (or the whole `~/.xrpl` directory) to an older state
+  restores the older revocation state with it; deliberate
+  record deletion followed by re-genesis is an operator act
+  with the same effect. Neither is claimed to be prevented.
+
+No stronger claim is made anywhere in the docs.
 
 ## Operator rules (all versions)
 

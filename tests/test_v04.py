@@ -380,6 +380,9 @@ with tempfile.TemporaryDirectory() as td:
                 "policy_version": C.POLICY_VERSION,
                 "profile": "adhoc-testnet",
                 "policy_sha256": "00" * 32,
+                "approved_sha256": "00" * 32,
+                "pairs_revision": 0,
+                "pairs_epoch": 0,
                 "tx": nan_pay, "tx_binary": "00"}
     core = {k: evil_env[k] for k in C.ENVELOPE_HASH_KEYS}
     evil_env["proposal_hash"] = C.canonical_hash(core)

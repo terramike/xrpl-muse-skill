@@ -204,13 +204,6 @@ def _cur_from_amount(a):
     return IssuedCurrency(currency=a["currency"], issuer=a["issuer"])
 
 
-def _amount_token(a):
-    """Canonical token of a book amount: ("XRP", None) or (CURRENCY, issuer)."""
-    if isinstance(a, str):
-        return ("XRP", None)
-    return C.norm_token(a["currency"], a["issuer"])
-
-
 def _funded_leg(offer, leg):
     """Real (funded) quantity of one leg of a book_offers level.
 
@@ -221,6 +214,14 @@ def _funded_leg(offer, leg):
     zero for the same reason. An absent funded field means the offer is
     fully funded, so the nominal amount applies. Returns a Decimal, or
     None when the level is malformed (caller skips it).
+
+    The funded field's asset is compared against the leg's asset by
+    WIRE identity (fix round 1, SOL finding 1): the SDK's wire
+    conversion applied directly to both book amounts — never the
+    legacy display comparison, which can call two different wire
+    assets the same (or one asset by two names different). A funded
+    value whose currency cannot be wire-converted is unreadable and
+    counts as zero, like any other unreadable funded value.
     """
     funded_key = {"TakerGets": "taker_gets_funded",
                   "TakerPays": "taker_pays_funded"}[leg]
@@ -228,7 +229,8 @@ def _funded_leg(offer, leg):
         raw = offer[funded_key]
         try:
             v = C.amount_value(raw)
-            same_asset = _amount_token(raw) == _amount_token(offer[leg])
+            same_asset = C.amount_wire_asset(raw) \
+                == C.amount_wire_asset(offer[leg])
         except Exception:  # noqa: BLE001 — unreadable funded value
             return Decimal(0)
         if not same_asset or not v.is_finite() or v < 0:
@@ -243,7 +245,7 @@ def _funded_leg(offer, leg):
     return v
 
 
-def book_reference(client, pays, gets, policy):
+def book_reference(client, pays, gets, policy, snapshot=None):
     """Depth-weighted mid price (gets per pays) from the live book.
 
     P1-5 invariants:
@@ -269,24 +271,43 @@ def book_reference(client, pays, gets, policy):
     Returns (dw_mid, None) or (None, denial_reason). Fail closed.
     """
     pays_c, gets_c = _cur_from_amount(pays), _cur_from_amount(gets)
-    pay_tok = C.norm_token(pays["currency"] if isinstance(pays, dict) else "XRP",
-                           pays.get("issuer") if isinstance(pays, dict) else None)
-    get_tok = C.norm_token(gets["currency"] if isinstance(gets, dict) else "XRP",
-                           gets.get("issuer") if isinstance(gets, dict) else None)
     # Quote asset of the approved pair being traded. check_policy's pair
     # gate (which runs before this) already proved {pays, gets} is an
     # approved pair; a dual-orientation approval (same unordered pair
     # listed twice with swapped base/quote) is ambiguous — fail closed.
-    quote_tok = None
-    for p in C.load_approved().values():
-        base = C.norm_token(p["base"], p.get("base_issuer"))
-        quote = C.norm_token(p["quote"], p.get("quote_issuer"))
-        if base != quote and {base, quote} == {pay_tok, get_tok}:
-            if quote_tok is not None:
-                return None, "pair quote asset is ambiguous (fail closed)"
-            quote_tok = quote
-    if quote_tok is None:
-        return None, "cannot determine the pair's quote asset (fail closed)"
+    # With a pairs snapshot (pairs spec §9.1) the comparison is over
+    # WIRE identity from that one snapshot; without one, the legacy
+    # display-form comparison over load_approved() runs unchanged.
+    if snapshot is not None:
+        pay_tok = C.amount_wire_asset(pays)
+        get_tok = C.amount_wire_asset(gets)
+        quote_tok = None
+        for _key, base, quote in C._pair_entries_wire(snapshot["pairs"]):
+            if base != quote and {base, quote} == {pay_tok, get_tok}:
+                if quote_tok is not None:
+                    return None, ("pair quote asset is ambiguous "
+                                  "(fail closed)")
+                quote_tok = quote
+        if quote_tok is None:
+            return None, ("cannot determine the pair's quote asset "
+                          "(fail closed)")
+        quote_label = C.display_currency(quote_tok[0])
+    else:
+        pay_tok = C.norm_token(pays["currency"] if isinstance(pays, dict) else "XRP",
+                               pays.get("issuer") if isinstance(pays, dict) else None)
+        get_tok = C.norm_token(gets["currency"] if isinstance(gets, dict) else "XRP",
+                               gets.get("issuer") if isinstance(gets, dict) else None)
+        quote_tok = None
+        for p in C.load_approved().values():
+            base = C.norm_token(p["base"], p.get("base_issuer"))
+            quote = C.norm_token(p["quote"], p.get("quote_issuer"))
+            if base != quote and {base, quote} == {pay_tok, get_tok}:
+                if quote_tok is not None:
+                    return None, "pair quote asset is ambiguous (fail closed)"
+                quote_tok = quote
+        if quote_tok is None:
+            return None, "cannot determine the pair's quote asset (fail closed)"
+        quote_label = quote_tok[0]
 
     # Pin ONE validated ledger, then read both sides at that exact index.
     try:
@@ -354,7 +375,7 @@ def book_reference(client, pays, gets, policy):
         return None, "crossed book (bid above ask) — cannot verify price (fail closed)"
     min_depth = Decimal(str(policy.get("min_book_depth", "5")))
     if ask_depth < min_depth or bid_depth < min_depth:
-        return None, (f"book too thin — funded {quote_tok[0]} depth "
+        return None, (f"book too thin — funded {quote_label} depth "
                       f"{min(ask_depth, bid_depth):f} < min {min_depth:f} "
                       f"(fail closed)")
     mid = (dw_ask + dw_bid) / 2
@@ -365,7 +386,7 @@ def book_reference(client, pays, gets, policy):
     return mid, None
 
 
-def check_deviation(client, tx, policy):
+def check_deviation(client, tx, policy, snapshot=None):
     """Offer limit vs live depth-weighted book mid, derived from the TX —
     never from stored metadata. Fail closed on any book anomaly."""
     pays, gets = tx["TakerPays"], tx["TakerGets"]
@@ -373,7 +394,7 @@ def check_deviation(client, tx, policy):
     if pv <= 0 or gv <= 0:
         return "offer has a zero amount"
     implied = gv / pv  # gets per pays
-    mid, problem = book_reference(client, pays, gets, policy)
+    mid, problem = book_reference(client, pays, gets, policy, snapshot)
     if problem:
         return problem
     dev_bps = abs(implied - mid) / mid * 10000
@@ -409,33 +430,65 @@ def check_require_dest_tag(client, dest, tag):
     return None
 
 
-def _allowlist_denials(tx):
+def _allowlist_denials(tx, snapshot=None):
     """Step-2 allowlist logic, extracted unchanged so Batch inners run
     the IDENTICAL pair/token checks as standalone transactions (spec §4
-    parity — reuse, no parallel checker)."""
+    parity — reuse, no parallel checker). With a pairs snapshot (pairs
+    spec §9.1) the identical checks run over WIRE identity from that
+    one snapshot; without one, the legacy display-form checks run
+    unchanged."""
     denials = []
     if tx.get("TransactionType") == "OfferCreate":
-        pay_tok = C.norm_token(
-            tx["TakerPays"]["currency"] if isinstance(tx["TakerPays"], dict) else "XRP",
-            tx["TakerPays"].get("issuer") if isinstance(tx["TakerPays"], dict) else None)
-        get_tok = C.norm_token(
-            tx["TakerGets"]["currency"] if isinstance(tx["TakerGets"], dict) else "XRP",
-            tx["TakerGets"].get("issuer") if isinstance(tx["TakerGets"], dict) else None)
+        if snapshot is not None:
+            pay_tok = C.amount_wire_asset(tx["TakerPays"])
+            get_tok = C.amount_wire_asset(tx["TakerGets"])
+            pair_set = C.approved_pair_set(snapshot)
+            label = C.display_currency
+            # D9 at the signer (fix round 1, SOL finding 1): a
+            # nonstandard wire asset displaying as exactly 3
+            # characters is refused even when it is pair-approved —
+            # it would share the real standard code's display-derived
+            # spend key and preview rendering.
+            for tok in (pay_tok, get_tok):
+                refusal = C.wire_asset_refusal(tok)
+                if refusal:
+                    denials.append(refusal)
+        else:
+            pay_tok = C.norm_token(
+                tx["TakerPays"]["currency"] if isinstance(tx["TakerPays"], dict) else "XRP",
+                tx["TakerPays"].get("issuer") if isinstance(tx["TakerPays"], dict) else None)
+            get_tok = C.norm_token(
+                tx["TakerGets"]["currency"] if isinstance(tx["TakerGets"], dict) else "XRP",
+                tx["TakerGets"].get("issuer") if isinstance(tx["TakerGets"], dict) else None)
+            pair_set = C.approved_pair_set()
+            label = lambda c: c  # noqa: E731 — legacy tokens are labels
         if pay_tok == get_tok:
             denials.append("offer pays and gets are the same asset")
-        elif frozenset((pay_tok, get_tok)) not in C.approved_pair_set():
+        elif frozenset((pay_tok, get_tok)) not in pair_set:
             denials.append(
-                f"pair {{{pay_tok[0]}.{str(pay_tok[1])[:8] if pay_tok[1] else ''}, "
-                f"{get_tok[0]}.{str(get_tok[1])[:8] if get_tok[1] else ''}}} "
+                f"pair {{{label(pay_tok[0])}.{str(pay_tok[1])[:8] if pay_tok[1] else ''}, "
+                f"{label(get_tok[0])}.{str(get_tok[1])[:8] if get_tok[1] else ''}}} "
                 f"is not an exactly-approved pair")
     else:
-        for ccy, iss in C.tx_tokens(tx):
-            if (ccy, iss) not in C.approved_token_set():
-                denials.append(f"token {ccy}.{str(iss)[:12]}… not in approved allowlist")
+        if snapshot is not None:
+            tokens = C.tx_tokens_wire(tx)
+            token_set = C.approved_token_set(snapshot)
+            label = C.display_currency
+            for tok in tokens:
+                refusal = C.wire_asset_refusal(tok)
+                if refusal:
+                    denials.append(refusal)
+        else:
+            tokens = C.tx_tokens(tx)
+            token_set = C.approved_token_set()
+            label = lambda c: c  # noqa: E731
+        for ccy, iss in tokens:
+            if (ccy, iss) not in token_set:
+                denials.append(f"token {label(ccy)}.{str(iss)[:12]}… not in approved allowlist")
     return denials
 
 
-def check_batch_policy(tx, policy, tracker, client):
+def check_batch_policy(tx, policy, tracker, client, snapshot=None):
     """Batch (XLS-56) policy validation — spec §4.
 
     Runs the RAW outer and every RAW inner through the standalone
@@ -484,7 +537,7 @@ def check_batch_policy(tx, policy, tracker, client):
                        for p in C.validate_inner_amounts(inner))
         # Allowlist from the inner JSON itself (identical code path).
         denials.extend(f"{label}: {d}"
-                       for d in _allowlist_denials(inner))
+                       for d in _allowlist_denials(inner, snapshot))
         itype = inner.get("TransactionType")
         if itype == "OfferCreate":
             # Same rule as standalone: bounded expiry, then deviation.
@@ -496,7 +549,7 @@ def check_batch_policy(tx, policy, tracker, client):
                 max_life = int(policy.get("max_offer_lifetime_seconds",
                                           86400))
                 if isinstance(exp, int) and now_r < exp <= now_r + max_life:
-                    dev = check_deviation(client, inner, policy)
+                    dev = check_deviation(client, inner, policy, snapshot)
                     if dev:
                         denials.append(f"{label}: {dev}")
                 else:
@@ -520,7 +573,7 @@ def check_batch_policy(tx, policy, tracker, client):
     return denials
 
 
-def check_policy(prop, tx, policy, client, tracker):
+def check_policy(prop, tx, policy, client, tracker, snapshot=None):
     """Return a list of denial reasons (empty = pass). Never signs.
     Every value is derived from the transaction JSON or the hash-bound
     envelope — never from stored summaries or metadata."""
@@ -542,7 +595,7 @@ def check_policy(prop, tx, policy, client, tracker):
             f"{policy['network_lock']!r}")
 
     # 2. allowlist from the TX JSON itself
-    denials.extend(_allowlist_denials(tx))
+    denials.extend(_allowlist_denials(tx, snapshot))
 
     # 3. fee cap
     fee_drops = int(tx.get("Fee", "0"))
@@ -558,7 +611,7 @@ def check_policy(prop, tx, policy, client, tracker):
             exp = tx["Expiration"]
             max_life = int(policy.get("max_offer_lifetime_seconds", 86400))
             if isinstance(exp, int) and now_r < exp <= now_r + max_life:
-                dev = check_deviation(client, tx, policy)
+                dev = check_deviation(client, tx, policy, snapshot)
                 if dev:
                     denials.append(dev)
             else:
@@ -595,7 +648,8 @@ def check_policy(prop, tx, policy, client, tracker):
     # standalone semantics — check_batch_policy already ran the per-inner
     # checks and the aggregate check_batch.
     if ttype == "Batch":
-        denials.extend(check_batch_policy(tx, policy, tracker, client))
+        denials.extend(check_batch_policy(tx, policy, tracker, client,
+                                          snapshot))
         spends = {}
         # Spends are only computed for a wire-valid batch: measuring
         # spends of a malformed inner could itself fail, and a refusal
@@ -817,7 +871,6 @@ def cmd_sign(args):
     # envelope verification: tamper evidence for everything the human reviewed
     try:
         tx = C.verify_proposal(prop, path)
-        C.verify_envelope_invariants(prop, tx)
     except C.ProposalError as e:
         C.audit("?", prop.get("proposal_hash", "?"), None,
                 prop.get("network", "?"), prop.get("account", "?"),
@@ -834,6 +887,38 @@ def cmd_sign(args):
                     prop.get("network", "?"), prop.get("account", "?"),
                     "proposal_rejected", str(e))
             raise
+
+    # Pairs admission (pairs spec §9.3): a format-5 proposal binds the
+    # approved-pairs state; the signer takes ONE snapshot under the
+    # shared lock and refuses unless the three-part invariant holds
+    # (commit record committed; live state == record; the proposal's
+    # bound state == record). The snapshot then feeds every pair check
+    # below — the signer never re-reads approved.json.
+    snapshot = None
+    if prop.get("format") == C.ENVELOPE_FORMAT:
+        try:
+            snapshot, problems = C.pairs_admission(prop)
+        except C.PairsError as e:
+            problems = [str(e)]
+        if problems:
+            for p in problems:
+                C.audit(prop.get("action", "?"),
+                        prop.get("proposal_hash", "?"), None,
+                        prop.get("network", "?"),
+                        prop.get("account", "?"),
+                        "proposal_rejected", f"pairs admission: {p}")
+            sys.exit("Proposal rejected: pairs admission failed — "
+                     + "; ".join(problems))
+    try:
+        if snapshot is not None:
+            C.verify_envelope_invariants(prop, tx, snapshot=snapshot)
+        else:
+            C.verify_envelope_invariants(prop, tx)
+    except C.ProposalError as e:
+        C.audit("?", prop.get("proposal_hash", "?"), None,
+                prop.get("network", "?"), prop.get("account", "?"),
+                "proposal_rejected", str(e))
+        sys.exit(f"Proposal rejected: {e}")
 
     # P1-1: the signing context (policy + credential + account + network +
     # state) is resolved from the bound profile BEFORE any credential access.
@@ -867,7 +952,11 @@ def cmd_sign(args):
         tracker.sweep_pending(client, client_network=prop["network"])
     except C.SpentTracker.StateError as ex:
         sys.exit(f"spend state error: {ex}")
-    denials, spends = check_policy(prop, tx, policy, client, tracker)
+    if snapshot is not None:
+        denials, spends = check_policy(prop, tx, policy, client, tracker,
+                                       snapshot=snapshot)
+    else:
+        denials, spends = check_policy(prop, tx, policy, client, tracker)
 
     # ---- the ceremony: everything below is DERIVED from the tx ----
     print("=" * 60)

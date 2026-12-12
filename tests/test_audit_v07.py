@@ -104,7 +104,7 @@ prop = make_mainnet_proposal()
 check("P1-1 proposal carries profile binding",
       prop.get("profile") == "main" and
       prop.get("policy_sha256") == policy_sha and
-      prop.get("format") == "xrpl-proposal/4")
+      prop.get("format") == "xrpl-proposal/5")
 
 def gate_args(profile):
     return SimpleNamespace(profile=profile, policy=None,
@@ -164,7 +164,7 @@ check("P1-1 envelope hash binds profile",
 tprop = make_mainnet_proposal(network="testnet", profile=None, pdigest=None)
 check("P1-1 testnet proposal has no profile binding",
       tprop.get("profile") in (None, "") and
-      tprop.get("format") == "xrpl-proposal/4")
+      tprop.get("format") == "xrpl-proposal/5")
 
 # ---------------------------------------------------------------- P1-2
 

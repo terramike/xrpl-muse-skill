@@ -737,7 +737,7 @@ class ProposerFeeCap(unittest.TestCase):
             lambda net, acct, act: ("adhoc-testnet",
                                     {"policy_path": str(p)},
                                     str(p), "d" * 64))
-        T.propose_wire = lambda txd, cfg, action, lines: (
+        T.propose_wire = lambda txd, cfg, action, lines, **kw: (
             proposed.append(txd), "h" * 64)[1]
         try:
             args = SimpleNamespace(inner=[

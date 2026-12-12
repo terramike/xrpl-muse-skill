@@ -1254,11 +1254,12 @@ def _run_sign_review42(entries_at_snapshot, rewrite_entries,
                             profile="p42", policy_sha256=digest)
     real_check_policy = S.check_policy
 
-    def interleaved(prop_, tx_, policy_, client_, tracker_):
+    def interleaved(prop_, tx_, policy_, client_, tracker_, **kw):
         # The policy file CHANGES after the snapshot read, before the
         # display — deterministically, at the one seam between them.
         _write_alt_policy42(alt, rewrite_entries)
-        return real_check_policy(prop_, tx_, policy_, client_, tracker_)
+        return real_check_policy(prop_, tx_, policy_, client_, tracker_,
+                                 **kw)
 
     old_make_client = C2.make_client
     S.check_policy = interleaved

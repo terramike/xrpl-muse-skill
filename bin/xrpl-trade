@@ -125,9 +125,18 @@ def get_client(network):
 
 # ---------- builders (pure: no network, no signing) ----------
 
+def _pair_value(currency):
+    """pair_currency_value with the CLI's exit-on-refusal surface
+    (pairs spec §6.1: it is the ONLY conversion the builder uses)."""
+    try:
+        return C.pair_currency_value(currency)
+    except C.PairsError as e:
+        sys.exit(str(e))
+
+
 def iou_amount(currency, issuer, value: Decimal):
     return IssuedCurrencyAmount(
-        currency=C.currency_code(currency), issuer=issuer, value=format(value, "f"))
+        currency=_pair_value(currency), issuer=issuer, value=format(value, "f"))
 
 
 def make_amount(ccy, issuer, value: Decimal):
@@ -144,7 +153,7 @@ def make_currency(ccy, issuer):
         return XRP()
     if not issuer:
         sys.exit(f"issuer required for {ccy}")
-    return IssuedCurrency(currency=C.currency_code(ccy), issuer=issuer)
+    return IssuedCurrency(currency=_pair_value(ccy), issuer=issuer)
 
 
 def build_gift_payment(donation_wallet, dest, amount: Decimal, ccy, issuer):
@@ -249,8 +258,32 @@ def add_fee_args(p_):
                          "fee exceeds it (never raises the fee)")
 
 
+def _proposer_snapshot():
+    """The proposer's one pairs snapshot (pairs spec §9.1): a strict
+    load — an invalid approved.json refuses the proposal outright."""
+    try:
+        return C.load_approved_snapshot()
+    except C.PairsError as e:
+        sys.exit(str(e))
+
+
+def _read_pair_args(args):
+    """Pair resolution for the READ-ONLY quote / plan-trade commands
+    (fix round 1, SOL finding 5). These commands build no proposal,
+    so they must stay independent of pair state: with both assets
+    supplied directly, pair state is not consulted at all (the legacy
+    direct path); with --pair, the lookup runs through the tolerant
+    read-only reader. Neither path loads the strict proposer
+    snapshot — a malformed approved.json cannot stop a plain quote,
+    and a missing commit record cannot trigger a genesis WRITE on a
+    read path."""
+    if getattr(args, "pair", None):
+        return C.resolve_pair(args, {"pairs": C.pairs_for_read()})
+    return C.resolve_pair(args)
+
+
 def propose(tx, client, cfg, action, summary_lines, fee_override=None,
-            max_fee=None):
+            max_fee=None, snapshot=None):
     """Set the fee from ONE validated fee quote, autofill the rest,
     hash into a bound envelope, save. Never submits."""
     # P1-1 approval binding: the proposal is bound to the signing profile
@@ -298,8 +331,14 @@ def propose(tx, client, cfg, action, summary_lines, fee_override=None,
         exp = time.strftime("%Y-%m-%dT%H:%M:%SZ",
                             time.gmtime(txd["Expiration"] + C.RIPPLE_EPOCH))
         lines.append(f"expires:  {exp}")
-    h, _ = C.save_proposal(txd, cfg["network"], txd["Account"], action,
-                           profile=prof_name, policy_sha256=pdigest)
+    if snapshot is not None:
+        h, _ = C.save_proposal(txd, cfg["network"], txd["Account"],
+                               action, profile=prof_name,
+                               policy_sha256=pdigest, snapshot=snapshot)
+    else:
+        h, _ = C.save_proposal(txd, cfg["network"], txd["Account"],
+                               action, profile=prof_name,
+                               policy_sha256=pdigest)
     print("=" * 60)
     print("PROPOSAL — review carefully. Nothing has been submitted.")
     print("=" * 60)
@@ -383,7 +422,7 @@ def funded_amt(offer, field):
 
 
 def cmd_quote(args, cfg, client):
-    base, base_issuer, quote, quote_issuer = C.resolve_pair(args)
+    base, base_issuer, quote, quote_issuer = _read_pair_args(args)
     base_amt = make_currency(base, base_issuer)
     quote_amt = make_currency(quote, quote_issuer)
     asks = book_side(client, base_amt, quote_amt, args.limit)
@@ -398,15 +437,46 @@ def cmd_quote(args, cfg, client):
         print(f"  {fmt_amt(o['TakerPays'])} @ {qv / bv:.6f} {quote}")
 
 
-def cmd_pairs(args, cfg, client):
-    pairs = C.load_approved()
-    if not pairs:
-        print(f"No approved pairs. Copy approved.example.json to {C.APPROVED_PATH}.")
-        return
-    for name in sorted(pairs):
-        p = pairs[name]
-        print(f"{name}: {p['base']} ({(p.get('base_issuer') or 'native')[:12]}) / "
-              f"{p['quote']} ({(p.get('quote_issuer') or 'native')[:12]})")
+def cmd_pairs(args):
+    """The pairs change ceremony (pairs spec v0.7): add/remove record
+    ONE pending change under a hash; approve applies exactly that
+    change as a two-phase commit; list/cancel/recover are
+    housekeeping. The engine lives in xrpl_common (pairs_propose /
+    pairs_approve / pairs_cancel / pairs_list / pairs_recover) and
+    returns (exit_code, lines). Bare `xrpl-trade pairs` is exactly
+    `pairs list`. There is no bypass: nothing here writes
+    approved.json except approve, and approve applies only the
+    recorded change."""
+    sub = getattr(args, "pairs_cmd", None) or "list"
+    if sub == "add":
+        code, lines = C.pairs_propose(
+            "add", args.pair, base=args.base, base_issuer=args.base_issuer,
+            quote=args.quote, quote_issuer=args.quote_issuer,
+            label=args.label)
+    elif sub == "remove":
+        code, lines = C.pairs_propose("remove", args.pair)
+    elif sub == "approve":
+        # The engine emits the re-rendered diff through this sink
+        # INSIDE its critical section, before any state file is
+        # replaced — flushed line by line, so the operator reads the
+        # snapshot's diff while the old approved.json is on disk.
+        def _emit_diff(diff_lines):
+            for ln in diff_lines:
+                print(ln, flush=True)
+
+        code, lines = C.pairs_approve(args.hash, emit=_emit_diff)
+    elif sub == "cancel":
+        code, lines = C.pairs_cancel()
+    elif sub == "recover":
+        code, lines = C.pairs_recover()
+    elif sub == "list":
+        code, lines = C.pairs_list()
+    else:
+        sys.exit(f"unknown pairs subcommand {sub!r}")
+    for ln in lines:
+        print(ln)
+    if code:
+        sys.exit(code)
 
 
 def cmd_offers(args, cfg, client):
@@ -447,7 +517,7 @@ def cmd_inspect_token(args, cfg, client):
 
 
 def cmd_plan_trade(args, cfg, client):
-    base, base_issuer, quote, quote_issuer = C.resolve_pair(args)
+    base, base_issuer, quote, quote_issuer = _read_pair_args(args)
     amount = C.dec(args.amount, "amount")
     price = C.dec(args.price, "price")
     side = args.side
@@ -639,7 +709,8 @@ def nft_safety_lines(args, nft_id, ask_xrp):
 
 def cmd_buy(args, cfg, client):
     acct = need_account(cfg)
-    base, bi, quote, qi = C.resolve_pair(args)
+    snapshot = _proposer_snapshot()
+    base, bi, quote, qi = C.resolve_pair(args, snapshot)
     amt = C.dec(args.amount, "amount"); price = C.dec(args.price, "price")
     cost = (amt * price).quantize(Decimal("0.000001"), rounding=ROUND_DOWN)
     tx = build_offer_tx(acct, base, bi, quote, qi, amt, price, "buy",
@@ -650,12 +721,14 @@ def cmd_buy(args, cfg, client):
              f"max spend: {cost} {quote}",
              *safety_lines(args, base, bi, quote, qi)],
             fee_override=getattr(args, "fee", None),
-            max_fee=getattr(args, "max_fee", None))
+            max_fee=getattr(args, "max_fee", None),
+            snapshot=snapshot)
 
 
 def cmd_sell(args, cfg, client):
     acct = need_account(cfg)
-    base, bi, quote, qi = C.resolve_pair(args)
+    snapshot = _proposer_snapshot()
+    base, bi, quote, qi = C.resolve_pair(args, snapshot)
     amt = C.dec(args.amount, "amount"); price = C.dec(args.price, "price")
     proceeds = (amt * price).quantize(Decimal("0.000001"), rounding=ROUND_DOWN)
     tx = build_offer_tx(acct, base, bi, quote, qi, amt, price, "sell",
@@ -666,13 +739,16 @@ def cmd_sell(args, cfg, client):
              f"min proceeds: {proceeds} {quote}",
              *safety_lines(args, base, bi, quote, qi)],
             fee_override=getattr(args, "fee", None),
-            max_fee=getattr(args, "max_fee", None))
+            max_fee=getattr(args, "max_fee", None),
+            snapshot=snapshot)
 
 
 def cmd_trustline(args, cfg, client):
     acct = need_account(cfg)
+    snapshot = None
     if getattr(args, "pair", None):
-        base, bi, _, _ = C.resolve_pair(args)
+        snapshot = _proposer_snapshot()
+        base, bi, _, _ = C.resolve_pair(args, snapshot)
         if base == "XRP":
             sys.exit("XRP needs no trustline.")
         currency, issuer = base, bi
@@ -687,7 +763,8 @@ def cmd_trustline(args, cfg, client):
             [f"token:  {currency}.{issuer}",
              f"limit:  {limit}"],
             fee_override=getattr(args, "fee", None),
-            max_fee=getattr(args, "max_fee", None))
+            max_fee=getattr(args, "max_fee", None),
+            snapshot=snapshot)
 
 
 def cmd_cancel(args, cfg, client):
@@ -698,14 +775,15 @@ def cmd_cancel(args, cfg, client):
             max_fee=getattr(args, "max_fee", None))
 
 
-def _batch_inner_wire(spec, account):
+def _batch_inner_wire(spec, account, snapshot=None):
     """Build ONE Batch inner wire dict from a JSON inner spec, reusing
     the standalone builders (build_offer_tx / Payment / OfferCancel) so
     inner construction can never drift from the standalone commands.
     The wire is then normalized to inner form (spec §2): Fee "0", empty
     SigningPubKey, tfInnerBatchTxn as the ONLY flag, no
     LastLedgerSequence (the outer carries it). Sequence is assigned by
-    cmd_batch (outer Sequence + position)."""
+    cmd_batch (outer Sequence + position). The batch's ONE pairs
+    snapshot (pairs spec §9.1) feeds every inner's resolve_pair."""
     from types import SimpleNamespace
     action = spec.get("action")
     if action in ("buy", "sell"):
@@ -713,7 +791,7 @@ def _batch_inner_wire(spec, account):
                              quote=spec.get("quote"),
                              base_issuer=spec.get("base_issuer"),
                              quote_issuer=spec.get("quote_issuer"))
-        base, bi, quote, qi = C.resolve_pair(ns)
+        base, bi, quote, qi = C.resolve_pair(ns, snapshot)
         amt = C.dec(str(spec["amount"]), "amount")
         price = C.dec(str(spec["price"]), "price")
         tx = build_offer_tx(account, base, bi, quote, qi, amt, price,
@@ -743,7 +821,7 @@ def _batch_inner_wire(spec, account):
     return wire
 
 
-def propose_wire(txd, cfg, action, summary_lines):
+def propose_wire(txd, cfg, action, summary_lines, snapshot=None):
     """propose() for a hand-assembled wire dict (Batch): the same
     hash-bound envelope, profile binding, and ceremony printout as the
     model-based path. Never submits."""
@@ -758,8 +836,14 @@ def propose_wire(txd, cfg, action, summary_lines):
     ]
     prof_name, _prof, _ppath, pdigest = C.resolve_proposal_profile(
         cfg["network"], txd["Account"], action)
-    h, _ = C.save_proposal(txd, cfg["network"], txd["Account"], action,
-                           profile=prof_name, policy_sha256=pdigest)
+    if snapshot is not None:
+        h, _ = C.save_proposal(txd, cfg["network"], txd["Account"],
+                               action, profile=prof_name,
+                               policy_sha256=pdigest, snapshot=snapshot)
+    else:
+        h, _ = C.save_proposal(txd, cfg["network"], txd["Account"],
+                               action, profile=prof_name,
+                               policy_sha256=pdigest)
     print("=" * 60)
     print("PROPOSAL — review carefully. Nothing has been submitted.")
     print("=" * 60)
@@ -907,9 +991,10 @@ def cmd_batch(args, cfg, client):
     acct_info = client.request(
         AccountInfo(account=acct)).result["account_data"]
     outer_seq = int(acct_info["Sequence"])
+    snapshot = _proposer_snapshot()
     inners = []
     for i, spec in enumerate(specs):
-        wire = _batch_inner_wire(spec, acct)
+        wire = _batch_inner_wire(spec, acct, snapshot)
         wire["Sequence"] = outer_seq + i + 1
         inners.append({"RawTransaction": wire})
     outer = {"Account": acct, "TransactionType": "Batch",
@@ -961,7 +1046,7 @@ def cmd_batch(args, cfg, client):
              f"{fee_res['open_ledger_fee']}, base "
              f"{fee_res['base_fee']}) = {fee_drops} drops",
              *rendered[1:-3]]  # skip describe's type line + fee trailer
-    propose_wire(outer, cfg, "batch", lines)
+    propose_wire(outer, cfg, "batch", lines, snapshot=snapshot)
 
 
 def resolve_destination(to: str, cli_tag):
@@ -4609,7 +4694,35 @@ def main():
     p.add_argument("--base", default="XRP"); p.add_argument("--quote", default="RLUSD")
     p.add_argument("--base-issuer", default=None); p.add_argument("--quote-issuer", default=None)
     p.add_argument("--limit", type=int, default=5)
-    sub.add_parser("pairs", help="list approved trading pairs")
+    p = sub.add_parser("pairs", help="manage the approved trading pairs "
+                       "(add/remove propose a pending change; approve "
+                       "applies it; list shows the current pairs)")
+    psubs = p.add_subparsers(dest="pairs_cmd")
+    pa = psubs.add_parser("add", help="propose adding a pair (records "
+                          "a pending change; applies nothing)")
+    pa.add_argument("--pair", required=True,
+                    help="pair name, e.g. FUZZY/XRP")
+    pa.add_argument("--base", required=True)
+    pa.add_argument("--quote", required=True)
+    pa.add_argument("--base-issuer", default=None)
+    pa.add_argument("--quote-issuer", default=None)
+    pa.add_argument("--label", default=None,
+                    help="optional human label (1-40 chars, no control "
+                         "or format characters)")
+    pr = psubs.add_parser("remove", help="propose removing a pair by "
+                          "its exact stored key (records a pending "
+                          "change; applies nothing)")
+    pr.add_argument("--pair", required=True,
+                    help="the exact stored pair key, e.g. FUZZY/XRP")
+    psubs.add_parser("list", help="show the approved pairs, any "
+                     "pending change, and the ceremony state")
+    pap = psubs.add_parser("approve", help="apply the pending change "
+                           "with this exact hash (shown by add/remove)")
+    pap.add_argument("--hash", required=True,
+                     help="the full pending change hash (64 hex chars)")
+    psubs.add_parser("cancel", help="discard the pending pairs change")
+    psubs.add_parser("recover", help="finalize an interrupted pairs "
+                     "commit (works in read-only mode)")
     p = sub.add_parser("inspect-token", help="issuer risk: domain, transfer fee, freeze flags")
     p.add_argument("--currency", required=True); p.add_argument("--issuer", required=True)
     p = sub.add_parser("token-safety", help="xrpl.to scam check + risk score for an IOU (read-only)")
@@ -5078,6 +5191,11 @@ def main():
         # reads config.json only for the read-only flag.
         cmd_allowlist(args)
         return
+    if args.cmd == "pairs":
+        # Local-only: no config, no network client needed. The engine
+        # reads config.json only for the read-only flag.
+        cmd_pairs(args)
+        return
     if args.cmd == "favorites":
         # Local-only: no config, no network client needed.
         cmd_favorites(args)
@@ -5146,7 +5264,6 @@ def main():
         "setup": lambda: cmd_setup(args),
         "balance": lambda: cmd_balance(args, cfg, client),
         "quote": lambda: cmd_quote(args, cfg, client),
-        "pairs": lambda: cmd_pairs(args, cfg, client),
         "inspect-token": lambda: cmd_inspect_token(args, cfg, client),
         "token-safety": lambda: cmd_token_safety(args, cfg, client),
         "validators": lambda: cmd_validators(args, cfg, client),
