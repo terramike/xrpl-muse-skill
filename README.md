@@ -163,7 +163,7 @@ Every command documents itself: `xrpl-trade <command> --help`.
 Start with [`llms.txt`](llms.txt) — the curated entry point: what this is,
 the files that matter, the safety invariants. [`AGENTS.md`](AGENTS.md) has
 contributor guidance (tests, conventions, what never to touch).
-[`SKILL.md`](SKILL.md) is the operator manual (564 lines). Long command, menu, NFT, giveaway, and favorites sections live in `references/` and are linked from that file.
+[`SKILL.md`](SKILL.md) is the operator manual (815 lines). Long command, menu, NFT, giveaway, and favorites sections live in `references/` and are linked from that file.
 
 ## Deployment profiles
 
