@@ -23,6 +23,18 @@ Reading (no seed, no proposals):
   Advisory only: a hit is LOUD but never blocks; the human decides.
   Buy/sell proposals run this automatically on every IOU leg
   (`--no-safety` skips). Surfaces carry a "Data by xrpl.to" credit.
+  Optional: with `DIOPTRA_CHECK=1`, buy/sell proposals also show each
+  IOU leg's risk index and band from Dioptra's free daily snapshot
+  (https://dioptraxrpl.com/tokens/index.json), and trustline proposals
+  show it for the token. Off by default, advisory, fail-open, stdlib
+  only; `--no-safety` skips it too. Lines carry a "Data by Dioptra"
+  credit. The snapshot covers about 200 tokens; a token that is not in
+  it is shown as "no reading", not clean.
+  If `DIOPTRA_API_KEY` is also set to a prepaid Dioptra key
+  (https://dioptraxrpl.com/keys/), each leg is read live from
+  `/v1/token/report` ($0.02 per call, `X-API-Key` header) instead, with
+  the signed reading id. If the live call fails (401, 402, network),
+  the daily snapshot is shown with a note.
 - `xrpl_to.py nft-safety --nft-id <64-hex> [--ask-xrp 40]` — NFT
   buy-side safety: issuer scam-blocklist screen, tracked collection +
   floor (24h-ago floor), asking-price × floor multiple, cheapest live
