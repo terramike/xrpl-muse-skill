@@ -88,6 +88,11 @@ except ImportError:
     xrpl_eco = None  # ecosystem connectors unavailable; other commands unaffected
 
 try:
+    import xrpl_dioptra
+except ImportError:
+    xrpl_dioptra = None  # optional Dioptra lines unavailable; proposals unaffected
+
+try:
     import xrpl_forensics
 except ImportError:
     xrpl_forensics = None  # forensic tools unavailable; other commands unaffected
@@ -594,13 +599,25 @@ def safety_lines(args, base, base_issuer, quote, quote_issuer):
     the human and the signer policy stay the gate. A positive scam hit is
     printed LOUD but never blocks: blocklists can false-positive.
     """
-    if getattr(args, "no_safety", False) or xrpl_to is None:
+    if getattr(args, "no_safety", False):
         return []
-    try:
-        return xrpl_to.check_pair_legs(base, base_issuer, quote, quote_issuer)
-    except Exception:
-        return ["  ⚠️  xrpl.to safety check errored — treat as UNKNOWN, "
-                "not clean."]
+    lines = []
+    if xrpl_to is not None:
+        try:
+            lines = list(xrpl_to.check_pair_legs(base, base_issuer, quote,
+                                                 quote_issuer))
+        except Exception:
+            lines = ["  ⚠️  xrpl.to safety check errored — treat as UNKNOWN, "
+                     "not clean."]
+    # Optional Dioptra daily snapshot (DIOPTRA_CHECK=1); advisory, fail-open.
+    if xrpl_dioptra is not None:
+        try:
+            lines += xrpl_dioptra.check_pair_legs(base, base_issuer, quote,
+                                                 quote_issuer)
+        except Exception:
+            lines.append("  ⚠️  Dioptra check errored — treat as UNKNOWN, "
+                         "not clean.")
+    return lines
 
 
 def cmd_token_safety(args, cfg, client):
@@ -759,9 +776,17 @@ def cmd_trustline(args, cfg, client):
     limit = C.dec(args.limit, "limit")
     tx = TrustSet(account=acct,
                   limit_amount=iou_amount(currency, issuer, limit))
+    extra = []
+    if xrpl_dioptra is not None and not getattr(args, "no_safety", False):
+        try:
+            extra = xrpl_dioptra.check_token(currency, issuer)
+        except Exception:
+            extra = ["  ⚠️  Dioptra check errored — treat as UNKNOWN, "
+                     "not clean."]
     propose(tx, client, cfg, "trustline",
             [f"token:  {currency}.{issuer}",
-             f"limit:  {limit}"],
+             f"limit:  {limit}",
+             *extra],
             fee_override=getattr(args, "fee", None),
             max_fee=getattr(args, "max_fee", None),
             snapshot=snapshot)
